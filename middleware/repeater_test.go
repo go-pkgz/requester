@@ -20,9 +20,9 @@ import (
 )
 
 func TestRepeater_Passed(t *testing.T) {
-	var count int32
+	var count atomic.Int32
 	rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-		if atomic.AddInt32(&count, 1) >= 3 {
+		if count.Add(1) >= 3 {
 			resp := &http.Response{StatusCode: 201}
 			return resp, nil
 		}

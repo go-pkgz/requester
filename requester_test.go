@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -112,19 +113,19 @@ func TestRequester_With(t *testing.T) {
 		return middleware.RoundTripperFunc(fn)
 	}
 
-	var count int32
+	var count atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(100 * time.Millisecond)
 		assert.Equal(t, "blah", r.Header.Get("test"))
-		if atomic.LoadInt32(&count) == 0 {
+		if count.Load() == 0 {
 			assert.Empty(t, r.Header.Get("test2"))
 		}
-		if atomic.LoadInt32(&count) == 1 {
+		if count.Load() == 1 {
 			assert.Equal(t, "blah2", r.Header.Get("test2"))
 		}
 		_, err := w.Write([]byte("something"))
 		assert.NoError(t, err)
-		atomic.AddInt32(&count, 1)
+		count.Add(1)
 	}))
 	defer ts.Close()
 
@@ -623,4 +624,115 @@ func ExampleRequester_With() {
 		panic(err)
 	}
 	log.Printf("status2: %s", resp.Status)
+}
+
+func TestRequester_DoWithCache(t *testing.T) {
+	type doer interface {
+		Do(*http.Request) (*http.Response, error)
+	}
+	// starts a server for one subtest, its responses have the number of the call. get sends a request and returns the response
+	start := func(t *testing.T, cacheControl string) (get func(client doer, auth string) string, calls *atomic.Int32) {
+		t.Helper()
+		calls = &atomic.Int32{}
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if cacheControl != "" {
+				w.Header().Set("Cache-Control", cacheControl)
+			}
+			_, err := fmt.Fprintf(w, "response %d for %q", calls.Add(1), r.Header.Get("Authorization"))
+			assert.NoError(t, err)
+		}))
+		t.Cleanup(ts.Close)
+		return func(client doer, auth string) string {
+			req, err := http.NewRequest(http.MethodGet, ts.URL, http.NoBody)
+			if err != nil {
+				return err.Error()
+			}
+			if auth != "" {
+				req.Header.Set("Authorization", auth)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				return err.Error()
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return err.Error()
+			}
+			return string(body)
+		}, calls
+	}
+
+	t.Run("same request", func(t *testing.T) {
+		get, calls := start(t, "")
+		rq := New(http.Client{Timeout: 5 * time.Second}, middleware.Cache())
+		assert.Equal(t, `response 1 for ""`, get(rq, ""))
+		assert.Equal(t, `response 1 for ""`, get(rq, ""), "the second call takes the response from the cache")
+		assert.Equal(t, `response 1 for ""`, get(rq.Client(), ""), "a new client takes it as well")
+		assert.EqualValues(t, 1, calls.Load())
+	})
+
+	t.Run("another header", func(t *testing.T) {
+		get, calls := start(t, "")
+		rq := New(http.Client{Timeout: 5 * time.Second}, middleware.Cache())
+		assert.Equal(t, `response 1 for "user1"`, get(rq, "user1"))
+		assert.Equal(t, `response 2 for "user2"`, get(rq, "user2"))
+		assert.Equal(t, `response 1 for "user1"`, get(rq, "user1"))
+		assert.EqualValues(t, 2, calls.Load())
+	})
+
+	t.Run("derived requester", func(t *testing.T) {
+		get, calls := start(t, "")
+		rq := New(http.Client{Timeout: 5 * time.Second}, middleware.Cache())
+		assert.Equal(t, `response 1 for ""`, get(rq, ""))
+		assert.Equal(t, `response 2 for "user"`, get(rq, "user"))
+		assert.Equal(t, `response 1 for ""`, get(rq.With(middleware.MaxConcurrent(1)), ""), "uses the same cache")
+		assert.Equal(t, `response 2 for "user"`, get(rq.With(middleware.Header("Authorization", "user")), ""),
+			"the header is set above the cache")
+		assert.EqualValues(t, 2, calls.Load())
+	})
+
+	t.Run("middleware below the cache", func(t *testing.T) {
+		get, calls := start(t, "")
+		rq := New(http.Client{Timeout: 5 * time.Second}, middleware.Header("Authorization", "user"), middleware.Cache())
+		assert.Equal(t, `response 1 for "user"`, get(rq, ""))
+		assert.Equal(t, `response 2 for "user"`, get(rq, ""), "the cache can't see the header")
+		assert.EqualValues(t, 2, calls.Load())
+	})
+
+	t.Run("another transport", func(t *testing.T) {
+		get, calls := start(t, "")
+		handler := middleware.Cache()
+		first, second := New(http.Client{}, handler), New(http.Client{Transport: &http.Transport{DisableKeepAlives: true}}, handler)
+		assert.Equal(t, `response 1 for ""`, get(first, ""))
+		assert.Equal(t, `response 2 for ""`, get(second, ""), "it can have another certificate")
+		assert.Equal(t, `response 1 for ""`, get(first, ""))
+		assert.EqualValues(t, 2, calls.Load())
+	})
+
+	for _, cacheControl := range []string{"no-store", "private"} {
+		t.Run(cacheControl, func(t *testing.T) {
+			get, calls := start(t, cacheControl)
+			rq := New(http.Client{Timeout: 5 * time.Second}, middleware.Cache())
+			assert.Equal(t, `response 1 for ""`, get(rq, ""))
+			assert.Equal(t, `response 2 for ""`, get(rq, ""))
+			assert.EqualValues(t, 2, calls.Load())
+		})
+	}
+
+	t.Run("calls at the same time", func(t *testing.T) {
+		get, calls := start(t, "")
+		rq := New(http.Client{Timeout: 5 * time.Second}, middleware.Cache())
+		assert.Equal(t, `response 1 for ""`, get(rq, ""))
+		var wg sync.WaitGroup
+		for range 20 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.Equal(t, `response 1 for ""`, get(rq, ""))
+			}()
+		}
+		wg.Wait()
+		assert.EqualValues(t, 1, calls.Load())
+	})
 }

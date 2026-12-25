@@ -25,18 +25,25 @@ func Repeater(repeater RepeaterSvc, failOnCodes ...int) RoundTripperHandler {
 
 			var resp *http.Response
 			var err error
+			// http.Client ignores a response returned with an error, so the last failed one is closed too
+			fail := func(e error) error {
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				return e
+			}
 			e := repeater.Do(req.Context(), func() error {
 				resp, err = next.RoundTrip(req)
 				if err != nil {
-					return err //nolint:wrapcheck // error is wrapped at the outer level
+					return fail(err)
 				}
 				// no explicit codes provided, fail on any 4xx or 5xx
 				if len(failOnCodes) == 0 && resp.StatusCode >= 400 {
-					return errors.New(resp.Status)
+					return fail(errors.New(resp.Status))
 				}
 				// fail on provided codes only
 				if slices.Contains(failOnCodes, resp.StatusCode) {
-					return errors.New(resp.Status)
+					return fail(errors.New(resp.Status))
 				}
 				return nil
 			})

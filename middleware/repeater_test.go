@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -124,6 +125,60 @@ func TestRepeater_FailedStatus(t *testing.T) {
 		assert.Equal(t, 400, resp.StatusCode)
 		assert.Equal(t, 1, rmock.Calls())
 	})
+}
+
+func TestRepeater_ClosesFailedResponses(t *testing.T) {
+	repeater := &mocks.RepeaterSvcMock{DoFunc: func(_ context.Context, fun func() error, _ ...error) (err error) {
+		for range 3 {
+			if err = fun(); err == nil {
+				return nil
+			}
+		}
+		return err
+	}}
+
+	tests := []struct {
+		name       string
+		codes      []int
+		statuses   []int
+		err        error
+		wantClosed []bool
+		wantErr    string
+	}{
+		{name: "last attempt passed", statuses: []int{503, 503, 200}, wantClosed: []bool{true, true, false}},
+		{name: "all failed", statuses: []int{503, 503, 503}, wantClosed: []bool{true, true, true}, wantErr: "repeater: 503"},
+		{name: "all failed with codes", codes: []int{503}, statuses: []int{503, 503, 503}, wantClosed: []bool{true, true, true},
+			wantErr: "repeater: 503"},
+		{name: "response with error", statuses: []int{200, 200, 200}, err: errors.New("http error"),
+			wantClosed: []bool{true, true, true}, wantErr: "repeater: http error"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var bodies []*closeRecorder
+			rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+				status := tt.statuses[len(bodies)]
+				body := &closeRecorder{Reader: strings.NewReader("body")}
+				bodies = append(bodies, body)
+				return &http.Response{StatusCode: status, Status: strconv.Itoa(status), Body: body}, tt.err
+			}}
+			req, err := http.NewRequest("GET", "http://example.com/blah", http.NoBody)
+			require.NoError(t, err)
+
+			resp, err := Repeater(repeater, tt.codes...)(rmock).RoundTrip(req)
+			require.Len(t, bodies, len(tt.wantClosed))
+			for i, body := range bodies {
+				assert.Equal(t, tt.wantClosed[i], body.closed.Load(), "attempt %d", i+1)
+			}
+			require.NotNil(t, resp)
+			assert.Equal(t, tt.statuses[2], resp.StatusCode)
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestRepeater_EdgeCases(t *testing.T) {

@@ -120,7 +120,9 @@ func (c *CacheMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.includeBody && !bodyInKey && req.ContentLength > 0 { // the body was already read, the key can be the one of another request
+	// the body was already read, the key can be the one of another request. If the length is unknown and nothing was read,
+	// the key of an empty body is wrong only if GetBody can restore the body for a retry
+	if c.includeBody && !bodyInKey && (req.ContentLength > 0 || req.GetBody != nil) {
 		return c.send(req)
 	}
 	key := cacheKey{hash: hash}
@@ -130,8 +132,7 @@ func (c *CacheMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 	// or transport below could add a credential or change the request in another way, and the cache would not see it
 	transport, direct := c.next.(*http.Transport)
 	shareable := direct && bodyInKey
-	// the address goes in on its own, an opaque URL is written without it
-	sharedKey := cacheKey{transport: transport, hash: hashRequest(req, hash+req.URL.Host, req.Header)}
+	sharedKey := cacheKey{transport: transport, hash: hashRequest(req, hash, req.Header)}
 	if !found && shareable {
 		entry, found = c.shared.get(sharedKey, c.ttl)
 	}
@@ -149,8 +150,8 @@ func (c *CacheMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, err
 	}
 
-	// check if response code is allowed for caching
-	if !c.shouldCache(resp.StatusCode) {
+	// a nil body is left to http.Client, which rejects one with a positive length except for HEAD
+	if !c.shouldCache(resp.StatusCode) || resp.Body == nil {
 		return resp, nil
 	}
 
@@ -211,16 +212,16 @@ func (c *CacheMiddleware) makeKey(req *http.Request) (key string, bodyInKey bool
 	}
 
 	headers := make(http.Header, len(c.headers))
-	for _, h := range c.headers {
-		if vals := req.Header.Values(h); len(vals) > 0 {
-			headers[h] = vals
+	for name, vals := range req.Header { // a name set directly in the map can be in any case
+		if slices.ContainsFunc(c.headers, func(h string) bool { return strings.EqualFold(h, name) }) {
+			headers[name] = vals
 		}
 	}
 	return hashRequest(req, body, headers), bodyInKey, nil
 }
 
-// hashRequest makes a key of the method, URL and host of the request, the extra part and the headers.
-// every part goes in as a length-prefixed field, so a value of one part can't be read as another one
+// hashRequest makes a key of the request, the extra part and the headers. every part goes in as a length-prefixed
+// field, so a value of one part can't be read as another one
 func hashRequest(req *http.Request, extra string, header http.Header) string {
 	// req.Host overrides the URL host on the wire, responses from different virtual hosts must not share an entry
 	host := req.Host
@@ -240,8 +241,12 @@ func hashRequest(req *http.Request, extra string, header http.Header) string {
 	}
 	sort.Strings(headers)
 
+	// a URL with an opaque part is written without the user and the host, so the opaque part goes in on its own
+	u := *req.URL
+	u.Opaque = ""
+
 	var sb strings.Builder
-	for _, part := range []string{req.Method, req.URL.String(), host, extra, strings.Join(headers, "")} {
+	for _, part := range []string{req.Method, u.String(), req.URL.Opaque, host, extra, strings.Join(headers, "")} {
 		fmt.Fprintf(&sb, "%d:%s", len(part), part)
 	}
 
@@ -297,8 +302,8 @@ func CacheSize(size int) CacheOption {
 	}
 }
 
-// CacheWithBody includes request body in cache key. A request bypasses the cache if its ContentLength is positive and
-// differs from the number of bytes read, because the body was already read
+// CacheWithBody includes request body in cache key. A request with a body, other than http.NoBody, bypasses the cache if
+// its ContentLength is positive and differs from the number of bytes read, or if nothing was read and GetBody is set
 func CacheWithBody(c *CacheMiddleware) {
 	c.includeBody = true
 }

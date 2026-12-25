@@ -94,23 +94,13 @@ func TestMaxConcurrent_Advanced(t *testing.T) {
 		}
 
 		var (
-			active    atomic.Int32
-			maxActive atomic.Int32
-			errs      atomic.Int32
+			active atomic.Int32
+			errs   atomic.Int32
 		)
 
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
+			assert.LessOrEqual(t, active.Add(1), int32(5), "should never exceed max concurrent")
 			defer active.Add(-1)
-			for {
-				current := active.Load()
-				stored := maxActive.Load()
-				if current > stored {
-					maxActive.CompareAndSwap(stored, current)
-				}
-				if current <= stored {
-					break
-				}
-			}
 
 			// random delay and random errors
 			time.Sleep(time.Duration(rand.Intn(20)) * time.Millisecond) //nolint:gosec // no need for secure random here
@@ -138,7 +128,6 @@ func TestMaxConcurrent_Advanced(t *testing.T) {
 		}
 		wg.Wait()
 
-		assert.LessOrEqual(t, maxActive.Load(), int32(5), "should never exceed max concurrent")
 		t.Logf("errors encountered: %d", errs.Load())
 	})
 }

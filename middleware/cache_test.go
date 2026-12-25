@@ -407,6 +407,52 @@ func TestCache_Keys(t *testing.T) {
 		assert.Equal(t, int32(2), requestCount.Load())
 	})
 
+	t.Run("matches selected headers in any case", func(t *testing.T) {
+		calls := 0
+		h := Cache(CacheWithHeaders("Authorization"))(&mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+		}})
+		for _, header := range []http.Header{{"authorization": {"1"}}, {"authorization": {"2"}}, {"Authorization": {"3"}}, {}} {
+			req, err := http.NewRequest("GET", "http://example.com/", http.NoBody)
+			require.NoError(t, err)
+			req.Header = header
+			for range 2 {
+				resp, err := h.RoundTrip(req)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+			}
+		}
+		assert.Equal(t, 4, calls)
+	})
+
+	t.Run("opaque URLs of different requests get different cache entries", func(t *testing.T) {
+		calls := 0
+		h := Cache()(&mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+		}})
+		for _, tt := range []struct{ addr, opaque string }{
+			{"http://one.example.com/path", ""},
+			{"http://one.example.com/path", "//one.example.com/path"},
+			{"http://one.example.com/path", "/a%2Fb"},
+			{"http://two.example.com/path", "/a%2Fb"},
+			{"http://alice:1@one.example.com/path", "/a%2Fb"},
+			{"http://bob:2@one.example.com/path", "/a%2Fb"},
+		} {
+			req, err := http.NewRequest("GET", tt.addr, http.NoBody)
+			require.NoError(t, err)
+			req.Host, req.URL.Opaque = "example.com", tt.opaque
+			before := calls
+			for range 2 {
+				resp, err := h.RoundTrip(req)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+			}
+			assert.Equal(t, before+1, calls, "%s, opaque %q", tt.addr, tt.opaque)
+		}
+	})
+
 	t.Run("includes body in cache key when configured", func(t *testing.T) {
 		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
@@ -517,6 +563,24 @@ func TestCache_EdgeCases(t *testing.T) {
 		_, err = Cache()(rmock).RoundTrip(req)
 		require.EqualError(t, err, "cache: failed to read response body: unexpected EOF")
 		assert.True(t, body.closed.Load())
+	})
+
+	t.Run("response with nil body is not cached", func(t *testing.T) {
+		calls := 0
+		rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: 200, ContentLength: 4}, nil
+		}}
+		h := Cache()(rmock)
+		for range 2 {
+			req, err := http.NewRequest("GET", "http://example.com/", http.NoBody)
+			require.NoError(t, err)
+			resp, err := h.RoundTrip(req)
+			require.NoError(t, err)
+			assert.Nil(t, resp.Body)
+			assert.EqualValues(t, 4, resp.ContentLength)
+		}
+		assert.Equal(t, 2, calls)
 	})
 
 	t.Run("only specified status codes should be cached", func(t *testing.T) {
@@ -867,6 +931,36 @@ func TestCache_BodyAlreadyRead(t *testing.T) {
 			assert.Equal(t, len(tt.requests), calls)
 		})
 	}
+}
+
+func TestCache_BodyRestoredByRetry(t *testing.T) {
+	calls := 0
+	h := Cache(CacheMethods("POST"), CacheWithBody)(Retry(2, 0, RetryBufferBodies(true))(&mocks.RoundTripper{
+		RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+			calls++
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			if calls == 2 {
+				return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body))}, nil
+		}}))
+	req, err := http.NewRequest("POST", "http://example.com/", io.NopCloser(strings.NewReader("A")))
+	require.NoError(t, err)
+	empty, err := http.NewRequest("POST", "http://example.com/", http.NoBody)
+	require.NoError(t, err)
+	for i, tt := range []struct {
+		req  *http.Request
+		want string
+	}{{req, "A"}, {req, "A"}, {empty, ""}} {
+		resp, err := h.RoundTrip(tt.req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		assert.Equal(t, tt.want, string(body), "request %d", i)
+	}
+	assert.Equal(t, 4, calls)
 }
 
 func TestCache_EmptyBody(t *testing.T) {

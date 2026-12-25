@@ -78,7 +78,17 @@ func (m *Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 			if err != nil {
 				return nil, fmt.Errorf("cache: transport error: %w", err)
 			}
-			return httputil.DumpResponse(resp, true)
+			if resp.Request == nil {
+				resp.Request = req // tells the dump that a response to HEAD has a length but no body
+			}
+			dump, dumpErr := httputil.DumpResponse(resp, true)
+			if dumpErr != nil {
+				if resp.Body != nil {
+					_ = resp.Body.Close() // the dump leaves the body open if reading it fails
+				}
+				return nil, fmt.Errorf("cache: failed to read response: %w", dumpErr)
+			}
+			return dump, nil
 		})
 		if !sent && req.Body != nil {
 			_ = req.Body.Close() // a round tripper must close the body even if the request is not sent
@@ -88,7 +98,15 @@ func (m *Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 			return nil, fmt.Errorf("cache read for %s: %w", key, e)
 		}
 
-		body := cachedResp.([]byte)
+		var body []byte
+		switch v := cachedResp.(type) {
+		case []byte:
+			body = v
+		case string: // redis returns stored bytes as a string
+			body = []byte(v)
+		default:
+			return nil, fmt.Errorf("cache read for %s: unexpected type %T", key, v)
+		}
 		return http.ReadResponse(bufio.NewReader(bytes.NewReader(body)), req)
 	}
 	return middleware.RoundTripperFunc(fn)

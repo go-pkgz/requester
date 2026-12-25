@@ -378,24 +378,82 @@ func TestMiddleware_ClosesUnsentBody(t *testing.T) {
 
 func TestMiddleware_NilResponseBody(t *testing.T) {
 	svc := ServiceFunc(func(_ string, fn func() (any, error)) (any, error) { return fn() })
-	for _, status := range []int{http.StatusOK, http.StatusNoContent} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
+	tests := []struct {
+		method string
+		status int
+		length int64
+	}{
+		{method: "GET", status: http.StatusOK},
+		{method: "GET", status: http.StatusNoContent},
+		{method: "HEAD", status: http.StatusOK, length: 123},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s %d", tt.method, tt.status), func(t *testing.T) {
 			next := middleware.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: status, Header: http.Header{"K1": []string{"v1"}}}, nil
+				return &http.Response{StatusCode: tt.status, ContentLength: tt.length, Header: http.Header{"K1": []string{"v1"}}}, nil
 			})
-			req, err := http.NewRequest("GET", "http://example.com", http.NoBody)
+			req, err := http.NewRequest(tt.method, "http://example.com", http.NoBody)
 			require.NoError(t, err)
 
-			resp, err := New(svc).Middleware(next).RoundTrip(req)
+			resp, err := New(svc, Methods("GET", "HEAD")).Middleware(next).RoundTrip(req)
 			require.NoError(t, err)
 			data, err := io.ReadAll(resp.Body)
 			require.NoError(t, err)
 			require.NoError(t, resp.Body.Close())
 			assert.Empty(t, data)
-			assert.Equal(t, status, resp.StatusCode)
+			assert.Equal(t, tt.status, resp.StatusCode)
+			assert.Equal(t, tt.length, resp.ContentLength)
 			assert.Equal(t, "v1", resp.Header.Get("K1"))
 		})
 	}
+}
+
+func TestMiddleware_StoredValueType(t *testing.T) {
+	const stored = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"
+	tests := []struct {
+		name    string
+		value   any
+		wantErr string
+	}{
+		{name: "bytes", value: []byte(stored)},
+		{name: "string", value: stored},
+		{name: "unexpected type", value: 42, wantErr: "unexpected type int"},
+		{name: "nil", value: nil, wantErr: "unexpected type <nil>"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := ServiceFunc(func(string, func() (any, error)) (any, error) { return tt.value, nil })
+			req, err := http.NewRequest("GET", "http://example.com", http.NoBody)
+			require.NoError(t, err)
+
+			resp, err := New(svc).Middleware(http.DefaultTransport).RoundTrip(req)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			data, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, "body", string(data))
+		})
+	}
+}
+
+func TestMiddleware_ClosesFailedResponse(t *testing.T) {
+	body := &errorReader{err: errors.New("read error")}
+	next := middleware.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+	})
+	svc := ServiceFunc(func(_ string, fn func() (any, error)) (any, error) { return fn() })
+	req, err := http.NewRequest("GET", "http://example.com", http.NoBody)
+	require.NoError(t, err)
+
+	_, err = New(svc).Middleware(next).RoundTrip(req)
+	require.ErrorContains(t, err, "read error")
+	assert.True(t, body.closed)
 }
 
 type errorReader struct {

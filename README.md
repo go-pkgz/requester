@@ -239,9 +239,9 @@ Several options define what part of the request will be used for the key:
 -  `KeyWithHeadersIncluded(headers ...string)` - adds only requested headers
 -  `KeyWithHeadersExcluded(headers ...string)` - adds all headers excluded
 -  `KeyWithBody` - reads the entire request body into memory before sending the request and includes it in the cache key, not suitable for endless streams
--  `KeyFunc` - any custom logic provided by the caller
+-  `KeyFunc` - any custom logic provided by the caller, replaces the default key
 
-example: `cache.New(lruCache, cache.Methods("GET", "POST"), cache.KeyFunc(func(r *http.Request) string { return r.Host }))`
+example: `cache.New(lruCache, cache.Methods("GET", "POST"), cache.KeyFunc(func(r *http.Request) string { return r.Method + r.URL.String() }))`
 
 #### cache and streaming response
 

@@ -227,21 +227,21 @@ If the request is limited, it will wait till the limit is released.
 
 ### Cache middleware interface
 
-Cache expects the `LoadingCache` interface to implement a single method: `Get(key string, fn func() (interface{}, error)) (val interface{}, err error)`. [LCW](https://github.com/go-pkgz/lcw/) can be used directly, and in order to adopt other caches, see the provided `LoadingCacheFunc`.
+Cache expects the `LoadingCache` interface to implement a single method: `Get(key string, fn func() (interface{}, error)) (val interface{}, err error)`. [LCW](https://github.com/go-pkgz/lcw/) can be used directly, and in order to adopt other caches, see the provided `cache.ServiceFunc`.
 
 #### Caching Key and Allowed Requests
 
-By default, only `GET` calls are cached. This can be changed with the `Methods(methods ...string)` option. The default key is composed of the full URL, the effective host (`Request.Host` when set, otherwise the host of the URL) and the method. Requests that differ only in a header, such as `Authorization`, share a cached response unless one of the options below adds this header to the key.
+By default, only `GET` calls are cached. This can be changed with the `Methods(methods ...string)` option. The default key is composed of the full URL, the effective host (`Request.Host` when set, otherwise the host of the URL) and the method. Requests that differ only in a header, such as `Authorization`, share a cached response unless one of the options below adds this header to the key. The key includes only headers set before the request reaches the cache, so list the cache middleware before `BasicAuth`, `Header` and other middlewares adding headers.
 
 Several options define what part of the request will be used for the key:
 
 -  `KeyWithHeaders` - adds all headers to a key
 -  `KeyWithHeadersIncluded(headers ...string)` - adds only requested headers
 -  `KeyWithHeadersExcluded(headers ...string)` - adds all headers excluded
--  `KeyWithBody` - reads the entire request body into memory and includes it in the cache key
--  `KeyFunc` - any custom logic provided by the caller
+-  `KeyWithBody` - reads the entire request body into memory before sending the request and includes it in the cache key, not suitable for endless streams
+-  `KeyFunc` - any custom logic provided by the caller, replaces the default key
 
-example: `cache.New(lruCache, cache.Methods("GET", "POST"), cache.KeyFunc() {func(r *http.Request) string {return r.Host})`
+example: `cache.New(lruCache, cache.Methods("GET", "POST"), cache.KeyFunc(func(r *http.Request) string { return r.Method + r.URL.String() }))`
 
 #### cache and streaming response
 

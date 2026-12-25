@@ -190,26 +190,24 @@ func (r *RetryMiddleware) calcDelay(attempt int) time.Duration {
 		return 0
 	}
 
-	var delay time.Duration
+	// computed in float64, as the exponential delay overflows time.Duration after some 40 attempts
+	var delay float64
 	switch r.backoff {
 	case BackoffConstant:
-		delay = r.initialDelay
+		delay = float64(r.initialDelay)
 	case BackoffLinear:
-		delay = r.initialDelay * time.Duration(attempt)
+		delay = float64(r.initialDelay) * float64(attempt)
 	case BackoffExponential:
-		delay = r.initialDelay * time.Duration(math.Pow(2, float64(attempt-1)))
+		delay = math.Ldexp(float64(r.initialDelay), attempt-1)
 	}
-
-	if delay > r.maxDelay {
-		delay = r.maxDelay
-	}
+	delay = min(delay, float64(r.maxDelay))
 
 	if r.jitterFactor > 0 {
-		jitter := float64(delay) * r.jitterFactor
-		delay = time.Duration(float64(delay) + rand.Float64()*jitter - jitter/2) //nolint:gosec // week randomness is acceptable
+		jitter := delay * r.jitterFactor
+		delay += rand.Float64()*jitter - jitter/2 //nolint:gosec // week randomness is acceptable
 	}
 
-	return delay
+	return time.Duration(delay)
 }
 
 func (r *RetryMiddleware) shouldRetry(resp *http.Response) bool {

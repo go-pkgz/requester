@@ -228,8 +228,6 @@ func TestRepeater_EdgeCases(t *testing.T) {
 			body, err := io.ReadAll(r.Body)
 			require.NoError(t, err)
 			bodies = append(bodies, string(body))
-			// recreate body for next read
-			r.Body = io.NopCloser(bytes.NewReader(body))
 			return &http.Response{StatusCode: 500}, nil
 		}}
 
@@ -255,6 +253,68 @@ func TestRepeater_EdgeCases(t *testing.T) {
 		for _, body := range bodies {
 			assert.Equal(t, bodyContent, body)
 		}
+	})
+
+	t.Run("body that can't be read again is sent once", func(t *testing.T) {
+		var bodies []string
+		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			bodies = append(bodies, string(body))
+			return &http.Response{StatusCode: 503, Status: "503 Service Unavailable"}, nil
+		}}
+		repeater := &mocks.RepeaterSvcMock{DoFunc: func(_ context.Context, fun func() error, _ ...error) (err error) {
+			for range 3 {
+				if err = fun(); err == nil {
+					return nil
+				}
+			}
+			return err
+		}}
+
+		req, err := http.NewRequest("POST", "http://example.com/blah", io.MultiReader(strings.NewReader("test body")))
+		require.NoError(t, err)
+		require.Nil(t, req.GetBody)
+
+		resp, err := Repeater(repeater)(rmock).RoundTrip(req)
+		require.EqualError(t, err, "repeater: 503 Service Unavailable")
+		assert.Equal(t, 503, resp.StatusCode)
+		assert.Equal(t, []string{"test body"}, bodies)
+	})
+
+	t.Run("failed to get request body", func(t *testing.T) {
+		rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 503}, nil
+		}}
+		repeater := &mocks.RepeaterSvcMock{DoFunc: func(_ context.Context, fun func() error, _ ...error) error {
+			_ = fun()
+			return fun()
+		}}
+		req, err := http.NewRequest("POST", "http://example.com/blah", strings.NewReader("test body"))
+		require.NoError(t, err)
+		req.GetBody = func() (io.ReadCloser, error) { return nil, errors.New("no body") }
+
+		_, err = Repeater(repeater)(rmock).RoundTrip(req)
+		require.EqualError(t, err, "repeater: failed to get request body: no body")
+		assert.Equal(t, 1, rmock.Calls())
+	})
+
+	t.Run("closes body of a request never sent", func(t *testing.T) {
+		rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200}, nil
+		}}
+		repeater := &mocks.RepeaterSvcMock{DoFunc: func(context.Context, func() error, ...error) error {
+			return context.Canceled
+		}}
+		body := &closeRecorder{Reader: strings.NewReader("test body")}
+		req, err := http.NewRequest("POST", "http://example.com/blah", body)
+		require.NoError(t, err)
+		req.GetBody = func() (io.ReadCloser, error) { return body, nil }
+
+		_, err = Repeater(repeater)(rmock).RoundTrip(req)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 0, rmock.Calls())
+		assert.True(t, body.closed.Load())
 	})
 
 	t.Run("status code ranges", func(t *testing.T) {

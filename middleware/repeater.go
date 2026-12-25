@@ -23,6 +23,8 @@ func Repeater(repeater RepeaterSvc, failOnCodes ...int) RoundTripperHandler {
 				return next.RoundTrip(req)
 			}
 
+			hasBody := req.Body != nil && req.Body != http.NoBody
+			sent := false
 			var resp *http.Response
 			var err error
 			// http.Client ignores a response returned with an error, so the last failed one is closed too
@@ -32,7 +34,15 @@ func Repeater(repeater RepeaterSvc, failOnCodes ...int) RoundTripperHandler {
 				}
 				return e
 			}
-			e := repeater.Do(req.Context(), func() error {
+			attempt := func() error {
+				if sent && hasBody {
+					body, bodyErr := req.GetBody()
+					if bodyErr != nil {
+						return fmt.Errorf("failed to get request body: %w", bodyErr)
+					}
+					req.Body = body
+				}
+				sent = true
 				resp, err = next.RoundTrip(req)
 				if err != nil {
 					return fail(err)
@@ -46,7 +56,17 @@ func Repeater(repeater RepeaterSvc, failOnCodes ...int) RoundTripperHandler {
 					return fail(errors.New(resp.Status))
 				}
 				return nil
-			})
+			}
+
+			var e error
+			if hasBody && req.GetBody == nil {
+				e = attempt() // the body can't be read again, another attempt would send an empty one
+			} else {
+				e = repeater.Do(req.Context(), attempt)
+			}
+			if !sent && hasBody {
+				_ = req.Body.Close() // a round tripper must close the body even if the request is not sent
+			}
 			if e != nil {
 				return resp, fmt.Errorf("repeater: %w", e)
 			}

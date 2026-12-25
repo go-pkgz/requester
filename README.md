@@ -255,6 +255,8 @@ By default, the repeater will retry on any error and any status code >= 400. How
 
 In a special case where the user wants to retry only on the underlying transport errors (network, timeouts, etc.) and not on any status codes `Repeater(repeaterSvc, 0)` can be used.
 
+A request with a body is repeated only if `req.GetBody` is set (automatic for `strings.Reader`, `bytes.Buffer`, `bytes.Reader`). Other bodies can't be read again, so such a request is sent once.
+
 ### User-Defined Middlewares
 
 Users can add any additional handlers (middleware) to the chain. Each middleware provides `middleware.RoundTripperHandler` and

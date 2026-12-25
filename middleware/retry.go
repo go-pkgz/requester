@@ -105,6 +105,9 @@ func (r *RetryMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	for attempt := 0; attempt < attempts; attempt++ {
 		if req.Context().Err() != nil {
+			if attempt == 0 && req.Body != nil {
+				_ = req.Body.Close() // a round tripper must close the body even if the request is not sent
+			}
 			return nil, fmt.Errorf("retry: context error: %w", req.Context().Err())
 		}
 
@@ -160,10 +163,10 @@ func (r *RetryMiddleware) discard(resp *http.Response) {
 func (r *RetryMiddleware) bufferRequestBody(req *http.Request) error {
 	// read entire body (with limit for safety)
 	bodyBytes, err := io.ReadAll(io.LimitReader(req.Body, r.maxBufferSize+1))
+	_ = req.Body.Close()
 	if err != nil {
 		return fmt.Errorf("retry: failed to read request body: %w", err)
 	}
-	_ = req.Body.Close()
 
 	// check if body exceeds limit
 	if int64(len(bodyBytes)) > r.maxBufferSize {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -477,6 +478,63 @@ func TestRetry_RequestBodyHandling(t *testing.T) {
 		assert.Equal(t, 200, resp.StatusCode)
 		assert.Equal(t, int32(2), atomic.LoadInt32(&attemptCount))
 	})
+}
+
+func TestRetry_ClosesUnsentBody(t *testing.T) {
+	rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200}, nil
+	}}
+
+	t.Run("context cancelled before the first attempt", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		body := &closeRecorder{Reader: strings.NewReader("test body")}
+		req, err := http.NewRequestWithContext(ctx, "POST", "http://example.com/", body)
+		require.NoError(t, err)
+
+		_, err = Retry(3, time.Millisecond)(rmock).RoundTrip(req)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 0, rmock.Calls())
+		assert.True(t, body.closed.Load())
+	})
+
+	t.Run("sent body is not closed again when context is cancelled between attempts", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		body := &closeCounter{Reader: strings.NewReader("test body")}
+		sender := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
+			cancel()
+			return nil, errors.Join(errors.New("network error"), r.Body.Close())
+		}}
+		req, err := http.NewRequestWithContext(ctx, "POST", "http://example.com/", body)
+		require.NoError(t, err)
+		req.GetBody = func() (io.ReadCloser, error) { return body, nil }
+
+		_, err = Retry(3, time.Millisecond)(sender).RoundTrip(req)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 1, sender.Calls())
+		assert.Equal(t, 1, body.closes)
+	})
+
+	t.Run("buffering failed", func(t *testing.T) {
+		body := &closeRecorder{Reader: iotest.ErrReader(errors.New("broken body"))}
+		req, err := http.NewRequest("POST", "http://example.com/", body)
+		require.NoError(t, err)
+
+		_, err = Retry(3, time.Millisecond, RetryBufferBodies(true))(rmock).RoundTrip(req)
+		require.EqualError(t, err, "retry: failed to read request body: broken body")
+		assert.Equal(t, 0, rmock.Calls())
+		assert.True(t, body.closed.Load())
+	})
+}
+
+type closeCounter struct {
+	io.Reader
+	closes int
+}
+
+func (c *closeCounter) Close() error {
+	c.closes++
+	return nil
 }
 
 func TestRetry_RetryConditions(t *testing.T) {

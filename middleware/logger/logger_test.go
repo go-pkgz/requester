@@ -2,11 +2,13 @@ package logger
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -245,6 +247,37 @@ func TestMiddleware_PercentInTheLine(t *testing.T) {
 			assert.Contains(t, out, "POST http://example.com/a%20b?q=c%2Fd, ")
 			assert.Contains(t, out, `{"X-Test":["50%s"]}`)
 			assert.Contains(t, out, "body: 100% sure, %d items")
+		})
+	}
+}
+
+func TestMiddleware_NoBody(t *testing.T) {
+	twice := &mocks.RepeaterSvcMock{DoFunc: func(_ context.Context, fun func() error, _ ...error) error {
+		if fun() == nil {
+			return nil
+		}
+		return fun()
+	}}
+	for name, h := range map[string]middleware.RoundTripperHandler{
+		"retry": middleware.Retry(2, time.Millisecond), "repeater": middleware.Repeater(twice)} {
+		t.Run(name, func(t *testing.T) {
+			rmock := &mocks.RoundTripper{}
+			rmock.RoundTripFunc = func(*http.Request) (*http.Response, error) {
+				if rmock.Calls() == 1 {
+					return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+			}
+			var line string
+			loggerMock := &mocks.LoggerSvc{LogfFunc: func(format string, args ...any) { line = fmt.Sprintf(format, args...) }}
+			req, err := http.NewRequest("GET", "http://example.com/blah", http.NoBody)
+			require.NoError(t, err)
+			resp, err := New(loggerMock, WithBody).Middleware(h(rmock)).RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, 200, resp.StatusCode)
+			assert.Equal(t, 2, rmock.Calls())
+			assert.Contains(t, line, "GET http://example.com/blah,  body: , time: ")
 		})
 	}
 }

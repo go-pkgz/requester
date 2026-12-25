@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -479,6 +480,63 @@ func TestRetry_RequestBodyHandling(t *testing.T) {
 	})
 }
 
+func TestRetry_ClosesUnsentBody(t *testing.T) {
+	rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200}, nil
+	}}
+
+	t.Run("context cancelled before the first attempt", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		body := &closeRecorder{Reader: strings.NewReader("test body")}
+		req, err := http.NewRequestWithContext(ctx, "POST", "http://example.com/", body)
+		require.NoError(t, err)
+
+		_, err = Retry(3, time.Millisecond)(rmock).RoundTrip(req)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 0, rmock.Calls())
+		assert.True(t, body.closed.Load())
+	})
+
+	t.Run("sent body is not closed again when context is cancelled between attempts", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		body := &closeCounter{Reader: strings.NewReader("test body")}
+		sender := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
+			cancel()
+			return nil, errors.Join(errors.New("network error"), r.Body.Close())
+		}}
+		req, err := http.NewRequestWithContext(ctx, "POST", "http://example.com/", body)
+		require.NoError(t, err)
+		req.GetBody = func() (io.ReadCloser, error) { return body, nil }
+
+		_, err = Retry(3, time.Millisecond)(sender).RoundTrip(req)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 1, sender.Calls())
+		assert.Equal(t, 1, body.closes)
+	})
+
+	t.Run("buffering failed", func(t *testing.T) {
+		body := &closeRecorder{Reader: iotest.ErrReader(errors.New("broken body"))}
+		req, err := http.NewRequest("POST", "http://example.com/", body)
+		require.NoError(t, err)
+
+		_, err = Retry(3, time.Millisecond, RetryBufferBodies(true))(rmock).RoundTrip(req)
+		require.EqualError(t, err, "retry: failed to read request body: broken body")
+		assert.Equal(t, 0, rmock.Calls())
+		assert.True(t, body.closed.Load())
+	})
+}
+
+type closeCounter struct {
+	io.Reader
+	closes int
+}
+
+func (c *closeCounter) Close() error {
+	c.closes++
+	return nil
+}
+
 func TestRetry_RetryConditions(t *testing.T) {
 	t.Run("retry specific codes", func(t *testing.T) {
 		var attemptCount int32
@@ -596,6 +654,27 @@ func TestRetry_DiscardedResponses(t *testing.T) {
 		assert.Equal(t, 200, resp.StatusCode)
 		assert.True(t, bodies[0].closed.Load(), "response dropped after transport error should be closed")
 		assert.False(t, bodies[1].closed.Load(), "returned response should stay open")
+	})
+
+	t.Run("closes the last response returned with an error", func(t *testing.T) {
+		bodies := newBodies(2)
+		var attemptCount int32
+		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
+			count := atomic.AddInt32(&attemptCount, 1)
+			if count == 1 {
+				return nil, errors.New("network error")
+			}
+			return &http.Response{StatusCode: 503, Body: bodies[count-2]}, nil
+		}}
+
+		req, err := http.NewRequest("GET", "http://example.com/", http.NoBody)
+		require.NoError(t, err)
+
+		resp, err := Retry(3, time.Millisecond)(rmock).RoundTrip(req)
+		require.EqualError(t, err, "retry: transport error after 3 attempts: network error")
+		assert.Equal(t, 503, resp.StatusCode)
+		assert.True(t, bodies[0].closed.Load(), "retried response should be closed")
+		assert.True(t, bodies[1].closed.Load(), "response returned with an error should be closed")
 	})
 
 	t.Run("leaves the last response open when attempts are exhausted", func(t *testing.T) {

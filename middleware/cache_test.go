@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -499,6 +500,19 @@ func TestCache_EdgeCases(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, int32(4), atomic.LoadInt32(&requestCount), "each request should evict the previous one")
+	})
+
+	t.Run("closes response failed to read", func(t *testing.T) {
+		body := &closeRecorder{Reader: iotest.ErrReader(io.ErrUnexpectedEOF)}
+		rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: body}, nil
+		}}
+		req, err := http.NewRequest("GET", "http://example.com/", http.NoBody)
+		require.NoError(t, err)
+
+		_, err = Cache()(rmock).RoundTrip(req)
+		require.EqualError(t, err, "cache: failed to read response body: unexpected EOF")
+		assert.True(t, body.closed.Load())
 	})
 
 	t.Run("only specified status codes should be cached", func(t *testing.T) {

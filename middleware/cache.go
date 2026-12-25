@@ -92,10 +92,10 @@ func (c *CacheMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	// read and store response body
 	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
 	if err != nil {
 		return resp, fmt.Errorf("cache: failed to read response body: %w", err)
 	}
-	_ = resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 
 	// store in cache

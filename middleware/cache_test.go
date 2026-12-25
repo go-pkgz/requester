@@ -2,12 +2,17 @@ package middleware
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -571,4 +576,237 @@ func TestCache_EdgeCases(t *testing.T) {
 		assert.Equal(t, "Bearer token2", string(body3), "third request should be a new cache entry")
 		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount), "each authorization header should generate a new cache entry")
 	})
+}
+
+func TestCache_SharedResponses(t *testing.T) {
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path == "/login" {
+			w.Header().Set("Set-Cookie", "session=1")
+		}
+	}))
+	defer ts.Close()
+
+	type ctxKey struct{}
+	below := func(next http.RoundTripper) http.RoundTripper { // sets a credential for some users only
+		return RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if user := req.Context().Value(ctxKey{}).(string); user != "" {
+				req.Header.Set("Authorization", user)
+			}
+			return next.RoundTrip(req)
+		})
+	}
+
+	type call struct{ user, header, value, path, method, body string }
+	post := func(body string) call { return call{method: "POST", body: body} }
+	tests := []struct {
+		name  string
+		below RoundTripperHandler
+		opts  []CacheOption
+		calls []call
+		each  int // requests to the server if every call has a client of its own, as with Do
+		one   int // the same with one client for all calls
+	}{
+		{name: "same request", calls: []call{{}, {}, {}}, each: 1, one: 1},
+		{name: "header", calls: []call{{header: "X-Key", value: "1"}, {header: "X-Key", value: "2"}, {header: "X-Key", value: "1"}},
+			each: 2, one: 1},
+		{name: "header not canonical", calls: []call{{header: "x-key", value: "1"}, {header: "x-key", value: "2"}}, each: 2, one: 1},
+		{name: "header not selected", opts: []CacheOption{CacheWithHeaders("Accept")},
+			calls: []call{{header: "X-Key", value: "1"}, {header: "X-Key", value: "2"}}, each: 2, one: 1},
+		{name: "header selected", opts: []CacheOption{CacheWithHeaders("X-Key")},
+			calls: []call{{header: "X-Key", value: "1"}, {header: "X-Key", value: "2"}, {header: "X-Key", value: "2"}}, each: 2, one: 2},
+		{name: "middleware below", below: below, calls: []call{{}, {user: "a"}, {}}, each: 3, one: 1},
+		{name: "cookie in the response", calls: []call{{path: "/login"}, {path: "/login"}}, each: 2, one: 1},
+		{name: "body not in the key", opts: []CacheOption{CacheMethods("POST")}, calls: []call{post("1"), post("2")}, each: 2, one: 1},
+		{name: "body in the key", opts: []CacheOption{CacheMethods("POST"), CacheWithBody},
+			calls: []call{post("1"), post("2"), post("1"), post("")}, each: 3, one: 3},
+		{name: "size 0", opts: []CacheOption{CacheSize(0)}, calls: []call{{}, {}}, each: 2, one: 2},
+	}
+	run := func(t *testing.T, requests []call, client func() http.RoundTripper) int {
+		t.Helper()
+		calls.Store(0)
+		for _, c := range requests {
+			body := io.Reader(http.NoBody)
+			if c.body != "" {
+				body = strings.NewReader(c.body)
+			}
+			req, err := http.NewRequestWithContext(context.WithValue(context.Background(), ctxKey{}, c.user), c.method, ts.URL+c.path, body)
+			require.NoError(t, err)
+			if c.header != "" {
+				req.Header[c.header] = []string{c.value}
+			}
+			resp, err := client().RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+		}
+		return int(calls.Load())
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chain := func(h RoundTripperHandler) func() http.RoundTripper {
+				transport := &http.Transport{}
+				t.Cleanup(transport.CloseIdleConnections)
+				return func() http.RoundTripper {
+					if tt.below != nil {
+						return h(tt.below(transport))
+					}
+					return h(transport)
+				}
+			}
+			h := Cache(tt.opts...)
+			assert.Equal(t, tt.each, run(t, tt.calls, chain(h)), "a client for each call")
+			assert.Equal(t, tt.each, run(t, tt.calls, chain(h)), "another transport")
+			client := chain(Cache(tt.opts...))()
+			assert.Equal(t, tt.one, run(t, tt.calls, func() http.RoundTripper { return client }), "one client")
+		})
+	}
+
+	t.Run("opaque URL", func(t *testing.T) {
+		other := httptest.NewServer(ts.Config.Handler)
+		defer other.Close()
+		h := Cache()
+		calls.Store(0)
+		for _, addr := range []string{ts.URL, other.URL, ts.URL} {
+			req, err := http.NewRequest("GET", addr, http.NoBody)
+			require.NoError(t, err)
+			req.Host, req.URL.Opaque = "example.com", "/a%2Fb"
+			resp, err := h(http.DefaultTransport).RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+		}
+		assert.EqualValues(t, 2, calls.Load(), "one for each server")
+	})
+
+	t.Run("body that is not complete", func(t *testing.T) {
+		newRequest := func(body io.Reader, length int64) *http.Request {
+			req, err := http.NewRequest("POST", ts.URL, io.NopCloser(body))
+			require.NoError(t, err)
+			req.ContentLength = length
+			return req
+		}
+		h := Cache(CacheMethods("POST"), CacheWithBody)
+		for name, req := range map[string]*http.Request{
+			"read error":                   newRequest(iotest.ErrReader(errors.New("oh my")), -1),
+			"already read":                 newRequest(strings.NewReader(""), 4),
+			"already read in part":         newRequest(strings.NewReader("dy"), 4),
+			"already read, unknown length": newRequest(strings.NewReader(""), -1),
+		} {
+			_, bodyInKey := h(http.DefaultTransport).(*CacheMiddleware).makeKey(req)
+			assert.False(t, bodyInKey, name)
+		}
+
+		assert.Equal(t, 1, run(t, []call{post("")}, func() http.RoundTripper { return h(http.DefaultTransport) }))
+		resp, err := h(http.DefaultTransport).RoundTrip(newRequest(strings.NewReader(""), -1))
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		assert.EqualValues(t, 2, calls.Load(), "the response to the request without a body is not used")
+	})
+}
+
+func TestCache_WholeResponse(t *testing.T) {
+	newResponse := func() *http.Response {
+		return &http.Response{Status: "200 Fine", StatusCode: 200, Proto: "HTTP/2.0", ProtoMajor: 2, ContentLength: 4096,
+			Header: http.Header{"X-Key": {"1"}}, Trailer: http.Header{"X-Sum": {"2"}}, TransferEncoding: []string{"chunked"},
+			TLS: &tls.ConnectionState{ServerName: "example.com"}}
+	}
+	for method, length := range map[string]int64{"GET": 5, "HEAD": 4096} {
+		t.Run(method, func(t *testing.T) {
+			calls := 0
+			client := Cache(CacheMethods("GET", "HEAD"))(&mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
+				calls++
+				resp := newResponse()
+				resp.Trailer.Del("X-Sum")
+				resp.Body, resp.Request = io.NopCloser(trailerReader{strings.NewReader("hello"), resp.Trailer}), r
+				return resp, nil
+			}})
+			for i := range 3 {
+				req, err := http.NewRequest(method, "http://example.com/", http.NoBody)
+				require.NoError(t, err)
+				resp, err := client.RoundTrip(req)
+				require.NoError(t, err)
+				want := newResponse()
+				want.Body, want.Request = resp.Body, req
+				if i > 0 {
+					want.ContentLength = length
+				}
+				assert.Equal(t, want, resp)
+				assert.Same(t, req, resp.Request)
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				assert.Equal(t, "hello", string(body))
+
+				// the next response is not changed with this one
+				resp.Header.Set("X-Key", "changed")
+				resp.Trailer.Set("X-Sum", "changed")
+				resp.TransferEncoding[0], resp.TLS.ServerName = "changed", "changed"
+			}
+			assert.Equal(t, 1, calls)
+		})
+	}
+}
+
+// trailerReader sets the trailer at the end of the body, as net/http does
+type trailerReader struct {
+	io.Reader
+	trailer http.Header
+}
+
+func (r trailerReader) Read(b []byte) (int, error) {
+	n, err := r.Reader.Read(b)
+	if err == io.EOF {
+		r.trailer.Set("X-Sum", "2")
+	}
+	return n, err //nolint:wrapcheck // io.EOF has to stay as it is
+}
+
+func TestCache_ClosesRequestBody(t *testing.T) {
+	for _, opts := range [][]CacheOption{{CacheMethods("POST")}, {CacheMethods("POST"), CacheWithBody}} {
+		h := Cache(opts...)(&mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: http.NoBody}, r.Body.Close()
+		}})
+		for _, name := range []string{"sent", "from the cache"} {
+			body := &closeRecorder{Reader: strings.NewReader("body")}
+			req, err := http.NewRequest("POST", "http://example.com/", body)
+			require.NoError(t, err)
+			resp, err := h.RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.True(t, body.closed.Load(), "%s, %d options", name, len(opts))
+		}
+	}
+}
+
+func TestCache_EmptyBody(t *testing.T) {
+	var sent io.ReadCloser
+	h := Cache(CacheMethods("POST"), CacheWithBody)(&mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
+		sent = r.Body
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	}})
+	req, err := http.NewRequest("POST", "http://example.com/", http.NoBody)
+	require.NoError(t, err)
+	resp, err := h.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.NoBody, sent, "another body makes the transport send a chunked request")
+}
+
+func TestCacheStore(t *testing.T) {
+	s := newCacheStore()
+	a, b, c := cacheKey{hash: "a"}, cacheKey{hash: "b"}, cacheKey{hash: "c"}
+	for _, key := range []cacheKey{a, b, a} { // the second "a" is a request that ran at the same time as the first one
+		s.put(key, CacheEntry{}, 2)
+	}
+	assert.Equal(t, []cacheKey{b, a}, s.keys)
+	s.put(c, CacheEntry{}, 2)
+	assert.Equal(t, []cacheKey{a, c}, s.keys)
+	assert.Len(t, s.entries, 2)
+
+	_, found := s.get(a, time.Hour)
+	assert.True(t, found)
+	_, found = s.get(a, 0)
+	assert.False(t, found, "expired")
+	assert.Empty(t, s.keys)
+	assert.Empty(t, s.entries)
 }

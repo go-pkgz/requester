@@ -171,6 +171,19 @@ By default, the cache key is generated using:
 
 For example, enabling `CacheWithHeaders("Authorization")` will cache the same URL differently **for each unique Authorization token**.
 
+#### Cache and `Do`
+
+A client made with `Client()` keeps the responses it receives from the server and looks them up by the key above. `Do` makes a new client for every call, so the `Cache` handler also keeps responses for all clients. A client without a response of its own uses one of these only if:
+
+- `Cache` is the first middleware of the requester and sends directly over an `*http.Transport`, like the one a plain `http.Client{}` uses. A middleware or another transport below the cache could add credentials, and the cache would not see them
+- the request has the same headers, all of them, whatever `CacheWithHeaders` selects
+- the response did not set a cookie
+- the request has no body, or `CacheWithBody` is enabled and the bodies are the same
+
+Requesters with the same `Cache` handler share these responses if they have the same transport.
+
+If a header differs in every request, like a request ID, `Do` never finds a response in the cache. Keep a client made with `Client()` in this case, and select every header the response depends on, such as `Authorization`, with `CacheWithHeaders`.
+
 #### Cache Eviction Strategy
 
 - **Entries expire** when the TTL is reached.

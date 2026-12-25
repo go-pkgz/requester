@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -623,4 +624,77 @@ func ExampleRequester_With() {
 		panic(err)
 	}
 	log.Printf("status2: %s", resp.Status)
+}
+
+func TestRequester_DoWithCache(t *testing.T) {
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := fmt.Fprintf(w, "response %d for %q", calls.Add(1), r.Header.Get("Authorization"))
+		assert.NoError(t, err)
+	}))
+	defer ts.Close()
+
+	get := func(t *testing.T, rq *Requester, auth string) string {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, ts.URL, http.NoBody)
+		require.NoError(t, err)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := rq.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return string(body)
+	}
+
+	rq := New(http.Client{Timeout: 5 * time.Second}, middleware.Cache())
+	assert.Equal(t, `response 1 for ""`, get(t, rq, ""))
+	assert.Equal(t, `response 1 for ""`, get(t, rq, ""), "the second call takes the response from the cache")
+	assert.Equal(t, `response 2 for "user1"`, get(t, rq, "user1"))
+	assert.Equal(t, `response 3 for "user2"`, get(t, rq, "user2"))
+	assert.Equal(t, `response 2 for "user1"`, get(t, rq, "user1"))
+
+	assert.Equal(t, `response 1 for ""`, get(t, rq.With(middleware.MaxConcurrent(1)), ""), "a derived requester uses the same cache")
+	assert.Equal(t, `response 3 for "user2"`, get(t, rq.With(middleware.Header("Authorization", "user2")), ""), "set above the cache")
+
+	below := New(http.Client{Timeout: 5 * time.Second}, middleware.Header("Authorization", "user3"), middleware.Cache())
+	assert.Equal(t, `response 4 for "user3"`, get(t, below, ""))
+	assert.Equal(t, `response 5 for "user3"`, get(t, below, ""), "set below the cache, which can't see it")
+
+	handler := middleware.Cache()
+	first, second := New(http.Client{}, handler), New(http.Client{Transport: &http.Transport{DisableKeepAlives: true}}, handler)
+	assert.Equal(t, `response 6 for ""`, get(t, first, ""))
+	assert.Equal(t, `response 7 for ""`, get(t, second, ""), "another transport can have another certificate")
+	assert.Equal(t, `response 6 for ""`, get(t, first, ""))
+	resp, err := first.Client().Get(ts.URL)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, `response 6 for ""`, string(body), "a new client takes the response as well")
+
+	// calls at the same time take the stored responses as well
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, err := http.NewRequest(http.MethodGet, ts.URL, http.NoBody)
+			if !assert.NoError(t, err) {
+				return
+			}
+			resp, err := rq.Do(req)
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			assert.NoError(t, err)
+			assert.Equal(t, `response 1 for ""`, string(body))
+		}()
+	}
+	wg.Wait()
+	assert.EqualValues(t, 7, calls.Load())
 }

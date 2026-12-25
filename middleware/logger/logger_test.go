@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/go-pkgz/requester/middleware"
 	"github.com/go-pkgz/requester/middleware/mocks"
 )
 
@@ -211,4 +212,39 @@ func TestLogger_EdgeCases(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 200, resp.StatusCode)
 	})
+}
+
+func TestMiddleware_PercentInTheLine(t *testing.T) {
+	next := middleware.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+
+	tests := []struct {
+		name   string
+		format func(format string, args ...any) string
+	}{
+		{name: "always formats, like log.Printf", format: fmt.Sprintf},
+		{name: "formats with arguments only, like lgr", format: func(format string, args ...any) string {
+			if len(args) == 0 {
+				return format
+			}
+			return fmt.Sprintf(format, args...)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out string
+			svc := Func(func(format string, args ...any) { out += tt.format(format, args...) })
+			req, err := http.NewRequest(http.MethodPost, "http://example.com/a%20b?q=c%2Fd", strings.NewReader("100% sure, %d items"))
+			require.NoError(t, err)
+			req.Header.Set("X-Test", "50%s")
+			resp, err := New(svc, WithBody, WithHeaders).Middleware(next).RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			assert.Contains(t, out, "POST http://example.com/a%20b?q=c%2Fd, ")
+			assert.Contains(t, out, `{"X-Test":["50%s"]}`)
+			assert.Contains(t, out, "body: 100% sure, %d items")
+		})
+	}
 }

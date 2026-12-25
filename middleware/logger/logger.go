@@ -71,7 +71,7 @@ func (m Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 		}
 		resp, err = next.RoundTrip(req)
 		logParts = append(logParts, fmt.Sprintf("time: %v", time.Since(st)))
-		m.Logf(strings.Join(logParts, " "))
+		m.Logf("%s", strings.Join(logParts, " ")) // not as the format, the url, headers and body can have "%"
 		if err != nil {
 			return resp, fmt.Errorf("logger: %w", err)
 		}

@@ -17,13 +17,13 @@ import (
 )
 
 func TestMaxConcurrentHandler(t *testing.T) {
-	var concurrentCount int32
+	var concurrentCount atomic.Int32
 	rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-		c := atomic.AddInt32(&concurrentCount, 1)
+		c := concurrentCount.Add(1)
 		t.Logf("concurrent: %d", c)
 		assert.LessOrEqual(t, c, int32(8))
 		defer func() {
-			atomic.AddInt32(&concurrentCount, -1)
+			concurrentCount.Add(-1)
 		}()
 		resp := &http.Response{StatusCode: 201}
 		time.Sleep(time.Millisecond * time.Duration(rand.Intn(100))) // nolint
@@ -53,10 +53,10 @@ func TestMaxConcurrentHandler(t *testing.T) {
 func TestMaxConcurrent_Advanced(t *testing.T) {
 
 	t.Run("context cancellation", func(t *testing.T) {
-		var active int32
+		var active atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&active, 1)
-			defer atomic.AddInt32(&active, -1)
+			active.Add(1)
+			defer active.Add(-1)
 
 			select {
 			case <-r.Context().Done():
@@ -85,7 +85,7 @@ func TestMaxConcurrent_Advanced(t *testing.T) {
 		}
 		wg.Wait()
 
-		assert.LessOrEqual(t, atomic.LoadInt32(&active), int32(2))
+		assert.LessOrEqual(t, active.Load(), int32(2))
 	})
 
 	t.Run("stress test", func(t *testing.T) {
@@ -94,18 +94,18 @@ func TestMaxConcurrent_Advanced(t *testing.T) {
 		}
 
 		var (
-			active    int32
-			maxActive int32
-			errs      int32
+			active    atomic.Int32
+			maxActive atomic.Int32
+			errs      atomic.Int32
 		)
 
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			defer atomic.AddInt32(&active, -1)
+			defer active.Add(-1)
 			for {
-				current := atomic.LoadInt32(&active)
-				stored := atomic.LoadInt32(&maxActive)
+				current := active.Load()
+				stored := maxActive.Load()
 				if current > stored {
-					atomic.CompareAndSwapInt32(&maxActive, stored, current)
+					maxActive.CompareAndSwap(stored, current)
 				}
 				if current <= stored {
 					break
@@ -117,7 +117,7 @@ func TestMaxConcurrent_Advanced(t *testing.T) {
 
 			if rand.Float32() < 0.1 { //nolint:gosec // no need for secure random here
 				// 10% error rate
-				atomic.AddInt32(&errs, 1)
+				errs.Add(1)
 				return nil, errors.New("random error")
 			}
 
@@ -138,7 +138,7 @@ func TestMaxConcurrent_Advanced(t *testing.T) {
 		}
 		wg.Wait()
 
-		assert.LessOrEqual(t, atomic.LoadInt32(&maxActive), int32(5), "should never exceed max concurrent")
-		t.Logf("errors encountered: %d", atomic.LoadInt32(&errs))
+		assert.LessOrEqual(t, maxActive.Load(), int32(5), "should never exceed max concurrent")
+		t.Logf("errors encountered: %d", errs.Load())
 	})
 }

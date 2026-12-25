@@ -20,9 +20,9 @@ import (
 
 func TestRetry_BasicBehavior(t *testing.T) {
 	t.Run("retries on network error", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 			if count < 3 {
 				return nil, errors.New("network error")
 			}
@@ -36,13 +36,13 @@ func TestRetry_BasicBehavior(t *testing.T) {
 		resp, err := h.RoundTrip(req)
 		require.NoError(t, err)
 		assert.Equal(t, 200, resp.StatusCode)
-		assert.Equal(t, int32(3), atomic.LoadInt32(&attemptCount))
+		assert.Equal(t, int32(3), attemptCount.Load())
 	})
 
 	t.Run("retries on 5xx status by default", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 			if count < 3 {
 				return &http.Response{StatusCode: 503}, nil
 			}
@@ -56,13 +56,13 @@ func TestRetry_BasicBehavior(t *testing.T) {
 		resp, err := h.RoundTrip(req)
 		require.NoError(t, err)
 		assert.Equal(t, 200, resp.StatusCode)
-		assert.Equal(t, int32(3), atomic.LoadInt32(&attemptCount))
+		assert.Equal(t, int32(3), attemptCount.Load())
 	})
 
 	t.Run("no retry on 4xx by default", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&attemptCount, 1)
+			attemptCount.Add(1)
 			return &http.Response{StatusCode: 404}, nil
 		}}
 
@@ -73,13 +73,13 @@ func TestRetry_BasicBehavior(t *testing.T) {
 		resp, err := h.RoundTrip(req)
 		require.NoError(t, err)
 		assert.Equal(t, 404, resp.StatusCode)
-		assert.Equal(t, int32(1), atomic.LoadInt32(&attemptCount))
+		assert.Equal(t, int32(1), attemptCount.Load())
 	})
 
 	t.Run("fails with error after max attempts", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&attemptCount, 1)
+			attemptCount.Add(1)
 			return nil, errors.New("persistent network error")
 		}}
 
@@ -91,13 +91,13 @@ func TestRetry_BasicBehavior(t *testing.T) {
 		assert.Nil(t, resp)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "retry: transport error after 3 attempts")
-		assert.Equal(t, int32(3), atomic.LoadInt32(&attemptCount))
+		assert.Equal(t, int32(3), attemptCount.Load())
 	})
 
 	t.Run("respects request context cancellation", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&attemptCount, 1)
+			attemptCount.Add(1)
 			return nil, errors.New("network failure")
 		}}
 
@@ -113,7 +113,7 @@ func TestRetry_BasicBehavior(t *testing.T) {
 		_, err = h.RoundTrip(req)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "context canceled")
-		assert.Equal(t, int32(1), atomic.LoadInt32(&attemptCount), "should stop retrying after context cancellation")
+		assert.Equal(t, int32(1), attemptCount.Load(), "should stop retrying after context cancellation")
 	})
 }
 
@@ -150,9 +150,9 @@ func TestRetry_BackoffStrategies(t *testing.T) {
 	})
 
 	t.Run("verifies retry actually introduces delay", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 			if count < 4 {
 				return &http.Response{StatusCode: 503}, nil
 			}
@@ -169,7 +169,7 @@ func TestRetry_BackoffStrategies(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, 200, resp.StatusCode)
-		assert.Equal(t, int32(4), atomic.LoadInt32(&attemptCount))
+		assert.Equal(t, int32(4), attemptCount.Load())
 
 		// expected delay: 5ms + 10ms + 20ms = 35ms (exponential backoff), 10% jitter takes off up to 5%.
 		// there is no upper limit, a busy machine can take any time
@@ -179,11 +179,11 @@ func TestRetry_BackoffStrategies(t *testing.T) {
 
 func TestRetry_RequestBodyHandling(t *testing.T) {
 	t.Run("POST request with body retries correctly", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		expectedBody := "test request body"
 
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 
 			// read and verify the body content
 			bodyBytes, err := io.ReadAll(r.Body)
@@ -208,15 +208,15 @@ func TestRetry_RequestBodyHandling(t *testing.T) {
 		resp, err := h.RoundTrip(req)
 		require.NoError(t, err)
 		assert.Equal(t, 200, resp.StatusCode)
-		assert.Equal(t, int32(3), atomic.LoadInt32(&attemptCount))
+		assert.Equal(t, int32(3), attemptCount.Load())
 	})
 
 	t.Run("PUT request with GetBody function retries correctly", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		expectedBody := "test request body with GetBody"
 
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 
 			// read and verify the body content
 			bodyBytes, err := io.ReadAll(r.Body)
@@ -241,17 +241,17 @@ func TestRetry_RequestBodyHandling(t *testing.T) {
 		resp, err := h.RoundTrip(req)
 		require.NoError(t, err)
 		assert.Equal(t, 200, resp.StatusCode)
-		assert.Equal(t, int32(3), atomic.LoadInt32(&attemptCount))
+		assert.Equal(t, int32(3), attemptCount.Load())
 	})
 
 	t.Run("request without GetBody doesn't retry by default", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		expectedBody := "test request body"
 
 		customReader := io.NopCloser(strings.NewReader(expectedBody))
 
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 
 			// read the body content
 			bodyBytes, err := io.ReadAll(r.Body)
@@ -275,18 +275,18 @@ func TestRetry_RequestBodyHandling(t *testing.T) {
 		resp, err := h.RoundTrip(req)
 		require.NoError(t, err)
 		assert.Equal(t, 503, resp.StatusCode)
-		assert.Equal(t, int32(1), atomic.LoadInt32(&attemptCount), "should only attempt once when buffering disabled")
+		assert.Equal(t, int32(1), attemptCount.Load(), "should only attempt once when buffering disabled")
 	})
 
 	t.Run("request without GetBody buffers when enabled", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		expectedBody := "test request body"
 
 		// custom reader that doesn't get GetBody automatically
 		customReader := io.NopCloser(strings.NewReader(expectedBody))
 
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 
 			// read the body content
 			bodyBytes, err := io.ReadAll(r.Body)
@@ -311,18 +311,18 @@ func TestRetry_RequestBodyHandling(t *testing.T) {
 		resp, err := h.RoundTrip(req)
 		require.NoError(t, err)
 		assert.Equal(t, 200, resp.StatusCode)
-		assert.Equal(t, int32(3), atomic.LoadInt32(&attemptCount))
+		assert.Equal(t, int32(3), attemptCount.Load())
 	})
 
 	t.Run("request with disabled buffering doesn't retry", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		expectedBody := "test request body"
 
 		// custom reader that doesn't get GetBody automatically
 		customReader := io.NopCloser(strings.NewReader(expectedBody))
 
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 
 			// read the body content
 			bodyBytes, err := io.ReadAll(r.Body)
@@ -345,17 +345,17 @@ func TestRetry_RequestBodyHandling(t *testing.T) {
 		resp, err := h.RoundTrip(req)
 		require.NoError(t, err)
 		assert.Equal(t, 503, resp.StatusCode)
-		assert.Equal(t, int32(1), atomic.LoadInt32(&attemptCount), "should only attempt once when buffering disabled")
+		assert.Equal(t, int32(1), attemptCount.Load(), "should only attempt once when buffering disabled")
 	})
 
 	t.Run("request body exceeding max buffer size fails when buffering enabled", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		largeBody := strings.Repeat("x", 513) // just over 512 bytes
 
 		customReader := io.NopCloser(strings.NewReader(largeBody))
 
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&attemptCount, 1)
+			attemptCount.Add(1)
 			return &http.Response{StatusCode: 503}, nil
 		}}
 
@@ -368,17 +368,17 @@ func TestRetry_RequestBodyHandling(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "request body too large")
 		assert.Contains(t, err.Error(), "513 bytes exceeds 512 byte limit")
-		assert.Equal(t, int32(0), atomic.LoadInt32(&attemptCount), "should not attempt request when body too large")
+		assert.Equal(t, int32(0), attemptCount.Load(), "should not attempt request when body too large")
 	})
 
 	t.Run("request body at max buffer size succeeds", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		bodyContent := strings.Repeat("x", 512) // exactly 512 bytes
 
 		customReader := io.NopCloser(strings.NewReader(bodyContent))
 
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 
 			// verify body is available on all attempts
 			bodyBytes, err := io.ReadAll(r.Body)
@@ -398,15 +398,15 @@ func TestRetry_RequestBodyHandling(t *testing.T) {
 		resp, err := h.RoundTrip(req)
 		require.NoError(t, err)
 		assert.Equal(t, 200, resp.StatusCode)
-		assert.Equal(t, int32(2), atomic.LoadInt32(&attemptCount))
+		assert.Equal(t, int32(2), attemptCount.Load())
 	})
 }
 
 func TestRetry_RetryConditions(t *testing.T) {
 	t.Run("retry specific codes", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 			if count < 3 {
 				return &http.Response{StatusCode: 418}, nil // teapot error
 			}
@@ -420,13 +420,13 @@ func TestRetry_RetryConditions(t *testing.T) {
 		resp, err := h.RoundTrip(req)
 		require.NoError(t, err)
 		assert.Equal(t, 200, resp.StatusCode)
-		assert.Equal(t, int32(3), atomic.LoadInt32(&attemptCount))
+		assert.Equal(t, int32(3), attemptCount.Load())
 	})
 
 	t.Run("exclude codes from retry", func(t *testing.T) {
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 			if count < 3 {
 				return &http.Response{StatusCode: 404}, nil
 			}
@@ -440,7 +440,7 @@ func TestRetry_RetryConditions(t *testing.T) {
 		resp, err := h.RoundTrip(req)
 		require.NoError(t, err)
 		assert.Equal(t, 404, resp.StatusCode)
-		assert.Equal(t, int32(1), atomic.LoadInt32(&attemptCount))
+		assert.Equal(t, int32(1), attemptCount.Load())
 	})
 
 	t.Run("cannot use both include and exclude codes", func(t *testing.T) {
@@ -478,9 +478,9 @@ func TestRetry_DiscardedResponses(t *testing.T) {
 
 	t.Run("closes retried status responses and leaves the returned one open", func(t *testing.T) {
 		bodies := newBodies(3)
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 			if count < 3 {
 				return &http.Response{StatusCode: 502, Body: bodies[count-1]}, nil
 			}
@@ -501,9 +501,9 @@ func TestRetry_DiscardedResponses(t *testing.T) {
 
 	t.Run("closes response returned together with a transport error", func(t *testing.T) {
 		bodies := newBodies(2)
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 			if count < 2 {
 				return &http.Response{StatusCode: 502, Body: bodies[count-1]}, errors.New("network error")
 			}
@@ -523,9 +523,9 @@ func TestRetry_DiscardedResponses(t *testing.T) {
 
 	t.Run("leaves the last response open when attempts are exhausted", func(t *testing.T) {
 		bodies := newBodies(3)
-		var attemptCount int32
+		var attemptCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			count := atomic.AddInt32(&attemptCount, 1)
+			count := attemptCount.Add(1)
 			return &http.Response{StatusCode: 503, Body: bodies[count-1]}, nil
 		}}
 

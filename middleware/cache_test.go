@@ -23,9 +23,9 @@ import (
 
 func TestCache_BasicCaching(t *testing.T) {
 	t.Run("caches GET request", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 200,
 				Header:     http.Header{"X-Test": []string{"value"}},
@@ -51,7 +51,7 @@ func TestCache_BasicCaching(t *testing.T) {
 		require.NoError(t, err)
 		_ = resp2.Body.Close()
 
-		assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(1), requestCount.Load())
 		assert.Equal(t, 200, resp1.StatusCode)
 		assert.Equal(t, 200, resp2.StatusCode)
 		assert.Equal(t, "response body", string(body1))
@@ -61,9 +61,9 @@ func TestCache_BasicCaching(t *testing.T) {
 	})
 
 	t.Run("does not cache POST by default", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader("response body")),
@@ -80,13 +80,13 @@ func TestCache_BasicCaching(t *testing.T) {
 		_, err = h.RoundTrip(req)
 		require.NoError(t, err)
 
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(2), requestCount.Load())
 	})
 
 	t.Run("does not cache non-200 by default", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 404,
 				Body:       io.NopCloser(strings.NewReader("not found")),
@@ -103,16 +103,16 @@ func TestCache_BasicCaching(t *testing.T) {
 		_, err = h.RoundTrip(req)
 		require.NoError(t, err)
 
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(2), requestCount.Load())
 	})
 }
 
 func TestCache_Options(t *testing.T) {
 
 	t.Run("respects TTL", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader("response body")),
@@ -130,7 +130,7 @@ func TestCache_Options(t *testing.T) {
 		// second request - should be cached
 		_, err = h.RoundTrip(req)
 		require.NoError(t, err)
-		assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(1), requestCount.Load())
 
 		// wait for TTL to expire
 		time.Sleep(100 * time.Millisecond)
@@ -138,16 +138,16 @@ func TestCache_Options(t *testing.T) {
 		// third request - should hit the backend
 		_, err = h.RoundTrip(req)
 		require.NoError(t, err)
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(2), requestCount.Load())
 	})
 
 	t.Run("respects cache size", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
 			return &http.Response{
 				StatusCode: 200,
 				Header:     http.Header{"X-Test": []string{"value"}},
-				Body:       io.NopCloser(strings.NewReader(fmt.Sprintf("response %d", atomic.AddInt32(&requestCount, 1)))),
+				Body:       io.NopCloser(strings.NewReader(fmt.Sprintf("response %d", requestCount.Add(1)))),
 			}, nil
 		}}
 
@@ -170,13 +170,13 @@ func TestCache_Options(t *testing.T) {
 		// first request should be evicted, making a new backend call
 		_, _ = h.RoundTrip(req1)
 
-		assert.Equal(t, int32(4), atomic.LoadInt32(&requestCount), "First request should be evicted and re-fetched")
+		assert.Equal(t, int32(4), requestCount.Load(), "First request should be evicted and re-fetched")
 	})
 
 	t.Run("respects allowed methods", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 200,
 				Header:     http.Header{"X-Test": []string{"value"}},
@@ -192,7 +192,7 @@ func TestCache_Options(t *testing.T) {
 		require.NoError(t, err)
 		_, err = h.RoundTrip(req1)
 		require.NoError(t, err)
-		assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount), "GET requests should be cached")
+		assert.Equal(t, int32(1), requestCount.Load(), "GET requests should be cached")
 
 		// POST request should be cached
 		req2, _ := http.NewRequest(http.MethodPost, "http://example.com/", http.NoBody)
@@ -200,7 +200,7 @@ func TestCache_Options(t *testing.T) {
 		require.NoError(t, err)
 		_, err = h.RoundTrip(req2)
 		require.NoError(t, err)
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount), "POST requests should use different cache key")
+		assert.Equal(t, int32(2), requestCount.Load(), "POST requests should use different cache key")
 
 		// PUT request should not be cached
 		req3, _ := http.NewRequest(http.MethodPut, "http://example.com/", http.NoBody)
@@ -208,15 +208,15 @@ func TestCache_Options(t *testing.T) {
 		require.NoError(t, err)
 		_, err = h.RoundTrip(req3)
 		require.NoError(t, err)
-		assert.Equal(t, int32(4), atomic.LoadInt32(&requestCount), "PUT requests should not be cached")
+		assert.Equal(t, int32(4), requestCount.Load(), "PUT requests should not be cached")
 	})
 }
 
 func TestCache_Keys(t *testing.T) {
 	t.Run("different URLs get different cache entries", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader(r.URL.Path)),
@@ -245,13 +245,13 @@ func TestCache_Keys(t *testing.T) {
 
 		assert.Equal(t, "/1", string(body1))
 		assert.Equal(t, "/2", string(body2))
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(2), requestCount.Load())
 	})
 
 	t.Run("different Host with the same URL gets different cache entries", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader(r.Host)),
@@ -275,17 +275,17 @@ func TestCache_Keys(t *testing.T) {
 
 		assert.Equal(t, "victim.example", get(t, "victim.example"))
 		assert.Equal(t, "attacker.example", get(t, "attacker.example"))
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(2), requestCount.Load())
 
 		// repeated request with the same Host is served from cache
 		assert.Equal(t, "victim.example", get(t, "victim.example"))
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(2), requestCount.Load())
 	})
 
 	t.Run("Host matching the URL host shares the cache entry", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("body"))}, nil
 		}}
 
@@ -304,13 +304,13 @@ func TestCache_Keys(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, resp2.Body.Close())
 
-		assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(1), requestCount.Load())
 	})
 
 	t.Run("empty Host falls back to the URL host", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(_ *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("body"))}, nil
 		}}
 
@@ -330,13 +330,13 @@ func TestCache_Keys(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, resp2.Body.Close())
 
-		assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(1), requestCount.Load())
 	})
 
 	t.Run("header value can not impersonate another header", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(_ *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("body"))}, nil
 		}}
 
@@ -368,13 +368,13 @@ func TestCache_Keys(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, resp3.Body.Close())
 
-		assert.Equal(t, int32(3), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(3), requestCount.Load())
 	})
 
 	t.Run("includes headers in cache key when configured", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader(r.Header.Get("X-Test"))),
@@ -404,13 +404,13 @@ func TestCache_Keys(t *testing.T) {
 
 		assert.Equal(t, "value1", string(body1))
 		assert.Equal(t, "value2", string(body2))
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(2), requestCount.Load())
 	})
 
 	t.Run("includes body in cache key when configured", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			body, err := io.ReadAll(r.Body)
 			require.NoError(t, err)
 			return &http.Response{
@@ -440,16 +440,16 @@ func TestCache_Keys(t *testing.T) {
 
 		assert.Equal(t, "body1", string(body1))
 		assert.Equal(t, "body2", string(body2))
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount))
+		assert.Equal(t, int32(2), requestCount.Load())
 	})
 }
 
 func TestCache_EdgeCases(t *testing.T) {
 
 	t.Run("expired cache entry should be ignored", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader("fresh response")),
@@ -463,19 +463,19 @@ func TestCache_EdgeCases(t *testing.T) {
 
 		_, err = h.RoundTrip(req)
 		require.NoError(t, err, "first request should not fail")
-		assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount), "first request should hit backend")
+		assert.Equal(t, int32(1), requestCount.Load(), "first request should hit backend")
 
 		time.Sleep(100 * time.Millisecond)
 
 		_, err = h.RoundTrip(req)
 		require.NoError(t, err, "second request should not fail")
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount), "expired cache entry should not be used")
+		assert.Equal(t, int32(2), requestCount.Load(), "expired cache entry should not be used")
 	})
 
 	t.Run("cache size 1 should evict immediately", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader("cached response")),
@@ -503,13 +503,13 @@ func TestCache_EdgeCases(t *testing.T) {
 		_, err = h.RoundTrip(req1)
 		require.NoError(t, err)
 
-		assert.Equal(t, int32(4), atomic.LoadInt32(&requestCount), "each request should evict the previous one")
+		assert.Equal(t, int32(4), requestCount.Load(), "each request should evict the previous one")
 	})
 
 	t.Run("only specified status codes should be cached", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 202, // not in allowed list
 				Body:       io.NopCloser(strings.NewReader("not cached")),
@@ -523,17 +523,17 @@ func TestCache_EdgeCases(t *testing.T) {
 
 		_, err = h.RoundTrip(req)
 		require.NoError(t, err)
-		assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount), "first request should hit backend")
+		assert.Equal(t, int32(1), requestCount.Load(), "first request should hit backend")
 
 		_, err = h.RoundTrip(req)
 		require.NoError(t, err)
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount), "non-allowed status codes should not be cached")
+		assert.Equal(t, int32(2), requestCount.Load(), "non-allowed status codes should not be cached")
 	})
 
 	t.Run("headers should be included in cache key when configured", func(t *testing.T) {
-		var requestCount int32
+		var requestCount atomic.Int32
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&requestCount, 1)
+			requestCount.Add(1)
 			return &http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader(r.Header.Get("Authorization"))),
@@ -574,7 +574,7 @@ func TestCache_EdgeCases(t *testing.T) {
 		assert.Equal(t, "Bearer token1", string(body1), "first request should be cached separately")
 		assert.Equal(t, "Bearer token1", string(body2), "second request should be served from cache")
 		assert.Equal(t, "Bearer token2", string(body3), "third request should be a new cache entry")
-		assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount), "each authorization header should generate a new cache entry")
+		assert.Equal(t, int32(2), requestCount.Load(), "each authorization header should generate a new cache entry")
 	})
 }
 

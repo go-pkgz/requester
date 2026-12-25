@@ -113,19 +113,19 @@ func TestRequester_With(t *testing.T) {
 		return middleware.RoundTripperFunc(fn)
 	}
 
-	var count int32
+	var count atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(100 * time.Millisecond)
 		assert.Equal(t, "blah", r.Header.Get("test"))
-		if atomic.LoadInt32(&count) == 0 {
+		if count.Load() == 0 {
 			assert.Empty(t, r.Header.Get("test2"))
 		}
-		if atomic.LoadInt32(&count) == 1 {
+		if count.Load() == 1 {
 			assert.Equal(t, "blah2", r.Header.Get("test2"))
 		}
 		_, err := w.Write([]byte("something"))
 		assert.NoError(t, err)
-		atomic.AddInt32(&count, 1)
+		count.Add(1)
 	}))
 	defer ts.Close()
 

@@ -54,12 +54,12 @@ type RetryMiddleware struct {
 	maxBufferSize int64
 }
 
-// Retry creates retry middleware with provided options
+// Retry creates retry middleware with provided options, attempts below 1 are treated as 1
 func Retry(attempts int, initialDelay time.Duration, opts ...RetryOption) RoundTripperHandler {
 	return func(next http.RoundTripper) http.RoundTripper {
 		r := &RetryMiddleware{
 			next:          next,
-			attempts:      attempts,
+			attempts:      max(attempts, 1),
 			initialDelay:  initialDelay,
 			maxDelay:      30 * time.Second,
 			backoff:       BackoffExponential,
@@ -88,14 +88,14 @@ func (r *RetryMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	// prepare body for retries if needed
 	if hasBody && req.GetBody == nil && r.attempts > 1 {
-		if r.bufferBodies {
+		if r.bufferBodies && req.Context().Err() == nil { // reading the body of a cancelled request may block
 			// try to buffer body for retries
 			if err := r.bufferRequestBody(req); err != nil {
 				// buffering failed or body too large
 				return nil, err
 			}
 		} else {
-			// buffering disabled - can't retry with body
+			// not buffered - can't retry with body
 			attempts = 1
 		}
 	}
@@ -163,7 +163,8 @@ func (r *RetryMiddleware) discard(resp *http.Response) {
 // this consumes the original body - returns error if body is too large
 func (r *RetryMiddleware) bufferRequestBody(req *http.Request) error {
 	// read entire body (with limit for safety)
-	bodyBytes, err := io.ReadAll(io.LimitReader(req.Body, r.maxBufferSize+1))
+	limit := min(r.maxBufferSize, math.MaxInt64-1) // one more byte is read to detect a larger body
+	bodyBytes, err := io.ReadAll(io.LimitReader(req.Body, limit+1))
 	_ = req.Body.Close()
 	if err != nil {
 		return fmt.Errorf("retry: failed to read request body: %w", err)

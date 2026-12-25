@@ -69,7 +69,8 @@ type cacheKey struct {
 	hash      string
 }
 
-// cacheStore keeps up to the maximum number of entries for up to the TTL
+// cacheStore keeps up to the maximum number of entries. Expired entries are never returned, but can stay in memory
+// until the next get
 type cacheStore struct {
 	entries map[cacheKey]CacheEntry
 	keys    []cacheKey // maintains insertion order
@@ -111,19 +112,16 @@ func (s *cacheStore) removeOldest() {
 
 // RoundTrip implements http.RoundTripper
 func (c *CacheMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
-	// check if method is allowed
-	methodAllowed := slices.Contains(c.allowedMethods, req.Method)
-	if !methodAllowed {
-		resp, err := c.next.RoundTrip(req)
-		if err != nil {
-			return resp, fmt.Errorf("cache: transport error: %w", err)
-		}
-		return resp, nil
+	if !slices.Contains(c.allowedMethods, req.Method) {
+		return c.send(req)
 	}
 
 	hash, bodyInKey, err := c.makeKey(req) // generate cache key based on request
 	if err != nil {
 		return nil, err
+	}
+	if c.includeBody && !bodyInKey && req.ContentLength > 0 { // the body was already read, the key can be the one of another request
+		return c.send(req)
 	}
 	key := cacheKey{hash: hash}
 	entry, found := c.local.get(key, c.ttl)
@@ -146,9 +144,9 @@ func (c *CacheMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	// fetch fresh response
-	resp, err := c.next.RoundTrip(req)
+	resp, err := c.send(req)
 	if err != nil {
-		return resp, fmt.Errorf("cache: transport error: %w", err)
+		return resp, err
 	}
 
 	// check if response code is allowed for caching
@@ -166,10 +164,34 @@ func (c *CacheMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	entry = newCacheEntry(resp, body)
 	c.local.put(key, entry, c.maxKeys)
-	if shareable && len(resp.Header.Values("Set-Cookie")) == 0 { // a cookie is for one client
+	if shareable && !forOneClient(resp.Header) {
 		c.shared.put(sharedKey, entry, c.maxKeys)
 	}
 	return resp, nil
+}
+
+// send passes the request on without the cache
+func (c *CacheMiddleware) send(req *http.Request) (*http.Response, error) {
+	resp, err := c.next.RoundTrip(req)
+	if err != nil {
+		return resp, fmt.Errorf("cache: transport error: %w", err)
+	}
+	return resp, nil
+}
+
+// forOneClient is true if the response sets a cookie or its Cache-Control has no-store or private
+func forOneClient(header http.Header) bool {
+	if len(header.Values("Set-Cookie")) > 0 {
+		return true
+	}
+	for _, directive := range strings.Split(strings.Join(header.Values("Cache-Control"), ","), ",") {
+		name, _, _ := strings.Cut(directive, "=") // private can have a list of headers
+		name = strings.TrimSpace(name)
+		if strings.EqualFold(name, "no-store") || strings.EqualFold(name, "private") {
+			return true
+		}
+	}
+	return false
 }
 
 // makeKey generates a cache key based on the request details, bodyInKey is false if the request has a body the key does
@@ -184,7 +206,7 @@ func (c *CacheMiddleware) makeKey(req *http.Request) (key string, bodyInKey bool
 		}
 		req.Body = io.NopCloser(bytes.NewReader(b))
 		body = string(b)
-		// a request sent again can have nothing left to read, and the transport then sends the body from GetBody
+		// a request sent again can have nothing left to read, and the transport can then send the body from GetBody
 		bodyInKey = body != "" && (req.ContentLength <= 0 || int64(len(b)) == req.ContentLength)
 	}
 
@@ -234,7 +256,9 @@ func (c *CacheMiddleware) shouldCache(code int) bool {
 // Cache creates caching middleware with provided options. Every client the middleware is used in keeps the responses
 // it receives. Requester.Do makes a new client for each call, so a response is also kept for the other clients if Cache is
 // the first middleware and sends over an *http.Transport. They get it for a request that is the same in every header and
-// goes over the same transport, unless it sets a cookie. A request with a body needs CacheWithBody for that.
+// goes over the same transport, unless the response sets a cookie or has no-store or private in its Cache-Control.
+// A request with a body needs CacheWithBody for that. The cache doesn't see which proxy the transport picks for a request, so use a
+// separate Cache for each route if the response depends on it.
 func Cache(opts ...CacheOption) RoundTripperHandler {
 	shared := newCacheStore()
 	return func(next http.RoundTripper) http.RoundTripper {
@@ -266,14 +290,15 @@ func CacheTTL(ttl time.Duration) CacheOption {
 	}
 }
 
-// CacheSize sets maximum number of cached entries
+// CacheSize sets maximum number of cached entries, separately for the cache of each client and the one shared by all clients
 func CacheSize(size int) CacheOption {
 	return func(c *CacheMiddleware) {
 		c.maxKeys = size
 	}
 }
 
-// CacheWithBody includes request body in cache key
+// CacheWithBody includes request body in cache key. A request bypasses the cache if its ContentLength is positive and
+// differs from the number of bytes read, because the body was already read
 func CacheWithBody(c *CacheMiddleware) {
 	c.includeBody = true
 }

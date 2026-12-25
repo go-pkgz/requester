@@ -585,6 +585,7 @@ func TestCache_SharedResponses(t *testing.T) {
 		if r.URL.Path == "/login" {
 			w.Header().Set("Set-Cookie", "session=1")
 		}
+		w.Header()["Cache-Control"] = r.URL.Query()["cc"]
 	}))
 	defer ts.Close()
 
@@ -618,6 +619,14 @@ func TestCache_SharedResponses(t *testing.T) {
 			calls: []call{{header: "X-Key", value: "1"}, {header: "X-Key", value: "2"}, {header: "X-Key", value: "2"}}, each: 2, one: 2},
 		{name: "middleware below", below: below, calls: []call{{}, {user: "a"}, {}}, each: 3, one: 1},
 		{name: "cookie in the response", calls: []call{{path: "/login"}, {path: "/login"}}, each: 2, one: 1},
+		{name: "no-store", calls: []call{{path: "/?cc=no-store"}, {path: "/?cc=no-store"}}, each: 2, one: 1},
+		{name: "private", calls: []call{{path: "/?cc=private"}, {path: "/?cc=private"}}, each: 2, one: 1},
+		{name: "private with a value, in a list", calls: []call{{path: "/?cc=max-age%3D9+,+Private+%3D%22X-Key%22"},
+			{path: "/?cc=max-age%3D9+,+Private+%3D%22X-Key%22"}}, each: 2, one: 1},
+		{name: "no-store in the second header", calls: []call{{path: "/?cc=max-age%3D9&cc=NO-STORE"},
+			{path: "/?cc=max-age%3D9&cc=NO-STORE"}}, each: 2, one: 1},
+		{name: "other directives", calls: []call{{path: "/?cc=public,max-age%3D9&cc=x-private"},
+			{path: "/?cc=public,max-age%3D9&cc=x-private"}}, each: 1, one: 1},
 		{name: "body not in the key", opts: []CacheOption{CacheMethods("POST")}, calls: []call{post("1"), post("2")}, each: 2, one: 1},
 		{name: "body in the key", opts: []CacheOption{CacheMethods("POST"), CacheWithBody},
 			calls: []call{post("1"), post("2"), post("1"), post("")}, each: 3, one: 3},
@@ -802,6 +811,51 @@ func TestCache_BodyReadError(t *testing.T) {
 	assert.Equal(t, 1, calls)
 }
 
+func TestCache_BodyAlreadyRead(t *testing.T) {
+	newRequest := func(body string, read int) *http.Request {
+		req, err := http.NewRequest("POST", "http://example.com/", strings.NewReader(body))
+		require.NoError(t, err)
+		_, err = io.CopyN(io.Discard, req.Body, int64(read))
+		require.NoError(t, err)
+		return req
+	}
+	a, b := newRequest("A", 0), newRequest("B", 0)
+	tests := []struct {
+		name     string
+		requests []*http.Request
+		want     []string
+	}{
+		{"after an empty one", []*http.Request{newRequest("", 0), newRequest("A", 1)}, []string{"", "A"}},
+		{"before an empty one", []*http.Request{newRequest("A", 1), newRequest("", 0)}, []string{"A", ""}},
+		{"in part, after the same rest", []*http.Request{newRequest("B", 0), newRequest("AB", 1)}, []string{"B", "AB"}},
+		{"in part, before the same rest", []*http.Request{newRequest("AB", 1), newRequest("B", 0)}, []string{"AB", "B"}},
+		{"sent again", []*http.Request{a, b, a, b}, []string{"A", "B", "A", "B"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			client := Cache(CacheMethods("POST"), CacheWithBody)(&mocks.RoundTripper{
+				RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+					calls++
+					_, err := io.Copy(io.Discard, req.Body)
+					require.NoError(t, err)
+					body, err := req.GetBody() // http.Transport can send it in place of a body that was read
+					require.NoError(t, err)
+					return &http.Response{StatusCode: 200, Body: body}, nil
+				}})
+			for i, req := range tt.requests {
+				resp, err := client.RoundTrip(req)
+				require.NoError(t, err)
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				assert.Equal(t, tt.want[i], string(body), "request %d", i)
+			}
+			assert.Equal(t, len(tt.requests), calls)
+		})
+	}
+}
+
 func TestCache_EmptyBody(t *testing.T) {
 	var sent io.ReadCloser
 	h := Cache(CacheMethods("POST"), CacheWithBody)(&mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
@@ -814,6 +868,23 @@ func TestCache_EmptyBody(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	assert.Equal(t, http.NoBody, sent, "another body makes the transport send a chunked request")
+}
+
+func TestCache_EmptyBodyOfUnknownLength(t *testing.T) {
+	calls := 0
+	h := Cache(CacheWithBody)(&mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	}})
+	for i := 0; i < 2; i++ {
+		// the body of an incoming HTTP/2 request without one looks like this to the client that passes it on
+		req, err := http.NewRequest("GET", "http://example.com/", io.NopCloser(strings.NewReader("")))
+		require.NoError(t, err)
+		resp, err := h.RoundTrip(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+	}
+	assert.Equal(t, 1, calls)
 }
 
 func TestCacheStore(t *testing.T) {

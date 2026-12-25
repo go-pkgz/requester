@@ -171,16 +171,20 @@ By default, the cache key is generated using:
 
 For example, enabling `CacheWithHeaders("Authorization")` will cache the same URL differently **for each unique Authorization token**.
 
+With `CacheWithBody`, a request bypasses the cache if its `ContentLength` is positive and differs from the number of bytes read. This can happen when the same request is sent again and its body was already read. If the length is unknown, the cache takes what is left of the body as the whole body.
+
 #### Cache and `Do`
 
 A client made with `Client()` keeps the responses it receives from the server and looks them up by the key above. `Do` makes a new client for every call, so the `Cache` handler also keeps responses for all clients. A client without a response of its own uses one of these only if:
 
 - `Cache` is the first middleware of the requester and sends directly over an `*http.Transport`, like the one a plain `http.Client{}` uses. A middleware or another transport below the cache could add credentials, and the cache would not see them
 - the request has the same headers, all of them, whatever `CacheWithHeaders` selects
-- the response did not set a cookie
+- the response has no `Set-Cookie` header, and neither `no-store` nor `private` in its `Cache-Control`
 - the request has no body, or `CacheWithBody` is enabled and the bodies are the same
 
-Requesters with the same `Cache` handler share these responses if they have the same transport.
+Requesters with the same `Cache` handler share these responses if they have the same transport. The cache doesn't see which proxy the transport picks for a request, for example if `Transport.Proxy` reads the request context. Use a separate `Cache()` for each route if the response depends on it.
+
+`CacheSize` applies separately to the cache of each client and to the one shared by all clients. The shared one keeps up to `CacheSize` whole responses in memory between calls to `Do`, even if none of them is ever used again. An expired response can stay in memory until the next lookup in that cache.
 
 If a header differs in every request, like a request ID, `Do` never finds a response in the cache. Keep a client made with `Client()` in this case, and select every header the response depends on, such as `Authorization`, with `CacheWithHeaders`.
 

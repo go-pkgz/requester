@@ -656,6 +656,27 @@ func TestRetry_DiscardedResponses(t *testing.T) {
 		assert.False(t, bodies[1].closed.Load(), "returned response should stay open")
 	})
 
+	t.Run("closes the last response returned with an error", func(t *testing.T) {
+		bodies := newBodies(2)
+		var attemptCount int32
+		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
+			count := atomic.AddInt32(&attemptCount, 1)
+			if count == 1 {
+				return nil, errors.New("network error")
+			}
+			return &http.Response{StatusCode: 503, Body: bodies[count-2]}, nil
+		}}
+
+		req, err := http.NewRequest("GET", "http://example.com/", http.NoBody)
+		require.NoError(t, err)
+
+		resp, err := Retry(3, time.Millisecond)(rmock).RoundTrip(req)
+		require.EqualError(t, err, "retry: transport error after 3 attempts: network error")
+		assert.Equal(t, 503, resp.StatusCode)
+		assert.True(t, bodies[0].closed.Load(), "retried response should be closed")
+		assert.True(t, bodies[1].closed.Load(), "response returned with an error should be closed")
+	})
+
 	t.Run("leaves the last response open when attempts are exhausted", func(t *testing.T) {
 		bodies := newBodies(3)
 		var attemptCount int32

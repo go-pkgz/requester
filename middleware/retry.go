@@ -144,12 +144,13 @@ func (r *RetryMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	if lastError != nil {
+		r.discard(lastResponse) // http.Client ignores a response returned with an error
 		return lastResponse, fmt.Errorf("retry: transport error after %d attempts: %w", attempts, lastError)
 	}
 	return lastResponse, nil
 }
 
-// discard closes the body of a response dropped in favor of another attempt, releasing its connection.
+// discard closes the body of a response the caller is not going to read, releasing its connection.
 // the body is not drained first: a read has no time bound and blocks the retry on a stalled upstream.
 func (r *RetryMiddleware) discard(resp *http.Response) {
 	if resp == nil || resp.Body == nil {

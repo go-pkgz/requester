@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -626,6 +627,35 @@ func TestRetry_RetryConditions(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 404, resp.StatusCode)
 		assert.Equal(t, int32(1), atomic.LoadInt32(&attemptCount))
+	})
+
+	t.Run("exclude codes retries failed statuses only", func(t *testing.T) {
+		tests := []struct {
+			status, calls int
+		}{
+			{status: 200, calls: 1},
+			{status: 201, calls: 1},
+			{status: 304, calls: 1},
+			{status: 399, calls: 1},
+			{status: 400, calls: 3},
+			{status: 404, calls: 1},
+			{status: 429, calls: 3},
+			{status: 503, calls: 3},
+		}
+		for _, tt := range tests {
+			t.Run(strconv.Itoa(tt.status), func(t *testing.T) {
+				rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: tt.status}, nil
+				}}
+				req, err := http.NewRequest("POST", "http://example.com/", strings.NewReader("test body"))
+				require.NoError(t, err)
+
+				resp, err := Retry(3, time.Millisecond, RetryExcludeCodes(404, 401))(rmock).RoundTrip(req)
+				require.NoError(t, err)
+				assert.Equal(t, tt.status, resp.StatusCode)
+				assert.Equal(t, tt.calls, rmock.Calls())
+			})
+		}
 	})
 
 	t.Run("cannot use both include and exclude codes", func(t *testing.T) {

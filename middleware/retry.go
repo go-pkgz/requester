@@ -225,7 +225,7 @@ func (r *RetryMiddleware) shouldRetry(resp *http.Response) bool {
 // RetryOption represents option type for retry middleware
 type RetryOption func(r *RetryMiddleware)
 
-// RetryMaxDelay sets maximum delay between retries
+// RetryMaxDelay sets maximum delay between retries before jitter, which can shorten or extend it
 func RetryMaxDelay(d time.Duration) RetryOption {
 	return func(r *RetryMiddleware) {
 		r.maxDelay = d

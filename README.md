@@ -119,7 +119,7 @@ This default behavior ensures large file uploads work without memory issues, whi
 
 Retry Options:
 - `RetryWithBackoff(t BackoffType)` - set backoff strategy (Constant, Linear, or Exponential)
-- `RetryMaxDelay(d time.Duration)` - cap the maximum delay between retries
+- `RetryMaxDelay(d time.Duration)` - cap the delay between retries before jitter, which can shorten or extend it
 - `RetryWithJitter(f float64)` - add randomization to delays (0-1.0 factor)
 - `RetryOnCodes(codes ...int)` - retry only on specific status codes
 - `RetryExcludeCodes(codes ...int)` - retry on all 4xx and 5xx codes except specified

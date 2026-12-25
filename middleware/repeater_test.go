@@ -255,6 +255,18 @@ func TestRepeater_EdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("transport error without a response", func(t *testing.T) {
+		errTransport := errors.New("connection refused")
+		rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) { return nil, errTransport }}
+		repeater := &mocks.RepeaterSvcMock{DoFunc: func(_ context.Context, fun func() error, _ ...error) error { return fun() }}
+		req, err := http.NewRequest("GET", "http://example.com/blah", http.NoBody)
+		require.NoError(t, err)
+
+		resp, err := Repeater(repeater)(rmock).RoundTrip(req)
+		require.ErrorIs(t, err, errTransport)
+		assert.Nil(t, resp)
+	})
+
 	t.Run("body that can't be read again is sent once", func(t *testing.T) {
 		var bodies []string
 		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {

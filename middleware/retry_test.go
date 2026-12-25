@@ -841,3 +841,33 @@ func TestRetry_DiscardedResponses(t *testing.T) {
 			"every connection should be idle and closed, none held by a retried response")
 	})
 }
+
+// the exponential delay overflowed, and Retry sent the attempts after that without a pause
+func TestRetry_DelayAfterManyAttempts(t *testing.T) {
+	tests := []struct {
+		name    string
+		backoff BackoffType
+		initial time.Duration
+		capped  int // first attempt with the maximum delay, 0 for none
+	}{
+		{name: "exponential", backoff: BackoffExponential, initial: 100 * time.Millisecond, capped: 10},
+		{name: "exponential from a nanosecond", backoff: BackoffExponential, initial: 1, capped: 36},
+		{name: "exponential without a delay", backoff: BackoffExponential},
+		{name: "linear", backoff: BackoffLinear, initial: 100 * time.Millisecond, capped: 300},
+		{name: "constant", backoff: BackoffConstant, initial: time.Minute, capped: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, ok := Retry(3, tt.initial, RetryWithBackoff(tt.backoff), RetryWithJitter(0))(nil).(*RetryMiddleware)
+			require.True(t, ok)
+			assert.Equal(t, min(tt.initial, h.maxDelay), h.calcDelay(1))
+			var prev time.Duration
+			for attempt := 1; attempt <= 2000; attempt++ {
+				delay := h.calcDelay(attempt)
+				require.GreaterOrEqual(t, delay, prev, "attempt %d", attempt)
+				require.Equal(t, tt.capped > 0 && attempt >= tt.capped, delay == h.maxDelay, "attempt %d, delay %v", attempt, delay)
+				prev = delay
+			}
+		})
+	}
+}

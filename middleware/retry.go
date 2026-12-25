@@ -218,7 +218,7 @@ func (r *RetryMiddleware) shouldRetry(resp *http.Response) bool {
 	}
 
 	if len(r.excludeCodes) > 0 {
-		return !slices.Contains(r.excludeCodes, resp.StatusCode)
+		return resp.StatusCode >= 400 && !slices.Contains(r.excludeCodes, resp.StatusCode)
 	}
 
 	return resp.StatusCode >= 500
@@ -255,7 +255,7 @@ func RetryOnCodes(codes ...int) RetryOption {
 	}
 }
 
-// RetryExcludeCodes sets status codes that should not trigger a retry
+// RetryExcludeCodes sets status codes that should not trigger a retry, all other codes from 400 up do
 func RetryExcludeCodes(codes ...int) RetryOption {
 	return func(r *RetryMiddleware) {
 		r.excludeCodes = codes

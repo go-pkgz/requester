@@ -89,7 +89,7 @@ rq := requester.New(http.Client{}, middleware.Retry(3, 100*time.Millisecond,
     middleware.RetryMaxDelay(5*time.Second),                  // cap maximum delay
     middleware.RetryWithJitter(0.1),                          // add 10% randomization
     middleware.RetryOnCodes(503, 502),                        // retry only on specific codes
-    // or middleware.RetryExcludeCodes(404, 401),             // alternatively, retry on all except these codes
+    // or middleware.RetryExcludeCodes(404, 401),             // alternatively, retry on all 4xx and 5xx except these codes
     middleware.RetryBufferBodies(true),                       // enable body buffering for retries
     middleware.RetryMaxBufferSize(50*1024*1024),             // set max buffer size to 50MB
 ))
@@ -122,7 +122,7 @@ Retry Options:
 - `RetryMaxDelay(d time.Duration)` - cap the maximum delay between retries
 - `RetryWithJitter(f float64)` - add randomization to delays (0-1.0 factor)
 - `RetryOnCodes(codes ...int)` - retry only on specific status codes
-- `RetryExcludeCodes(codes ...int)` - retry on all codes except specified
+- `RetryExcludeCodes(codes ...int)` - retry on all 4xx and 5xx codes except specified
 - `RetryBufferBodies(enabled bool)` - enable or disable automatic body buffering for retries
 - `RetryMaxBufferSize(size int64)` - set maximum size of request bodies that will be buffered
 

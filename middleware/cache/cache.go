@@ -71,16 +71,18 @@ func (m *Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 			return nil, fmt.Errorf("cache key: %w", e)
 		}
 
+		sent := false
 		cachedResp, e := m.Get(key, func() (any, error) {
+			sent = true
 			resp, err = next.RoundTrip(req)
 			if err != nil {
 				return nil, fmt.Errorf("cache: transport error: %w", err)
 			}
-			if resp.Body == nil {
-				return nil, nil
-			}
 			return httputil.DumpResponse(resp, true)
 		})
+		if !sent && req.Body != nil {
+			_ = req.Body.Close() // a round tripper must close the body even if the request is not sent
+		}
 
 		if e != nil {
 			return nil, fmt.Errorf("cache read for %s: %w", key, e)

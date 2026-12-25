@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/go-pkgz/requester/middleware"
 	"github.com/go-pkgz/requester/middleware/mocks"
 )
 
@@ -278,7 +279,6 @@ func TestMiddleware_EdgeCases(t *testing.T) {
 }
 
 func TestMiddleware_KeyWithBody(t *testing.T) {
-	var sizes []int
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		assert.NoError(t, err)
@@ -287,15 +287,15 @@ func TestMiddleware_KeyWithBody(t *testing.T) {
 			assert.NoError(t, err)
 			return
 		}
-		sizes = append(sizes, len(body))
-		_, err = w.Write(body[len(body)-1:])
+		_, err = w.Write(body)
 		assert.NoError(t, err)
 	}))
 	defer ts.Close()
 
-	stored := map[string]any{}
+	stored, misses := map[string]any{}, 0
 	svc := ServiceFunc(func(key string, fn func() (any, error)) (any, error) {
 		if _, found := stored[key]; !found {
+			misses++
 			val, err := fn()
 			if err != nil {
 				return nil, err
@@ -319,22 +319,82 @@ func TestMiddleware_KeyWithBody(t *testing.T) {
 		for _, chunked := range []bool{false, true} {
 			t.Run(fmt.Sprintf("size %d, chunked %v", size, chunked), func(t *testing.T) {
 				clear(stored)
-				sizes = nil
-				for _, last := range []string{"x", "y", "x"} { // the third request is the same as the first one
-					var body io.Reader = strings.NewReader(strings.Repeat("a", size-1) + last)
+				misses = 0
+				for _, last := range []string{"x", "y", "x"} {
+					payload := strings.Repeat("a", size-1) + last
+					var body io.Reader = strings.NewReader(payload)
 					if chunked {
-						body = io.MultiReader(body) // hides the length
+						body = io.MultiReader(body)
 					}
 					resp, err := client.Post(ts.URL, "text/plain", body)
 					require.NoError(t, err)
 					data, err := io.ReadAll(resp.Body)
 					require.NoError(t, err)
 					require.NoError(t, resp.Body.Close())
-					assert.Equal(t, last, string(data))
+					assert.Equal(t, payload, string(data))
 				}
-				assert.Equal(t, []int{size, size}, sizes, "the whole body is sent, the third response is from the cache")
+				assert.Equal(t, 2, misses, "the third response is from the cache")
 			})
 		}
+	}
+}
+
+func TestMiddleware_ClosesUnsentBody(t *testing.T) {
+	hit := ServiceFunc(func(string, func() (any, error)) (any, error) {
+		return []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), nil
+	})
+	failed := ServiceFunc(func(string, func() (any, error)) (any, error) { return nil, errors.New("cache error") })
+	keyFunc := KeyFunc(func(r *http.Request) string { return r.Host })
+
+	tests := []struct {
+		name    string
+		svc     Service
+		opts    []func(m *Middleware)
+		wantErr string
+	}{
+		{name: "hit with default key", svc: hit, opts: []func(m *Middleware){Methods("POST")}},
+		{name: "hit with key func", svc: hit, opts: []func(m *Middleware){Methods("POST"), keyFunc}},
+		{name: "service error", svc: failed, opts: []func(m *Middleware){Methods("POST")}, wantErr: "cache error"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := &errorReader{err: errors.New("should not be read")}
+			req, err := http.NewRequest("POST", "http://example.com", body)
+			require.NoError(t, err)
+
+			resp, err := New(tt.svc, tt.opts...).Middleware(http.DefaultTransport).RoundTrip(req)
+			assert.True(t, body.closed)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+		})
+	}
+}
+
+func TestMiddleware_NilResponseBody(t *testing.T) {
+	svc := ServiceFunc(func(_ string, fn func() (any, error)) (any, error) { return fn() })
+	for _, status := range []int{http.StatusOK, http.StatusNoContent} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			next := middleware.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: status, Header: http.Header{"K1": []string{"v1"}}}, nil
+			})
+			req, err := http.NewRequest("GET", "http://example.com", http.NoBody)
+			require.NoError(t, err)
+
+			resp, err := New(svc).Middleware(next).RoundTrip(req)
+			require.NoError(t, err)
+			data, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Empty(t, data)
+			assert.Equal(t, status, resp.StatusCode)
+			assert.Equal(t, "v1", resp.Header.Get("K1"))
+		})
 	}
 }
 

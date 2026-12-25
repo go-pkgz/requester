@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -93,6 +94,22 @@ func TestRetry_BasicBehavior(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "retry: transport error after 3 attempts")
 		assert.Equal(t, int32(3), atomic.LoadInt32(&attemptCount))
+	})
+
+	t.Run("sends once with attempts below 1", func(t *testing.T) {
+		for _, attempts := range []int{0, -1} {
+			rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 503}, nil
+			}}
+			req, err := http.NewRequest("GET", "http://example.com/", http.NoBody)
+			require.NoError(t, err)
+
+			resp, err := Retry(attempts, time.Millisecond)(rmock).RoundTrip(req)
+			require.NoError(t, err)
+			require.NotNil(t, resp, "attempts %d", attempts)
+			assert.Equal(t, 503, resp.StatusCode)
+			assert.Equal(t, 1, rmock.Calls())
+		}
 	})
 
 	t.Run("respects request context cancellation", func(t *testing.T) {
@@ -447,6 +464,39 @@ func TestRetry_RequestBodyHandling(t *testing.T) {
 		assert.Contains(t, err.Error(), "request body too large")
 		assert.Contains(t, err.Error(), "513 bytes exceeds 512 byte limit")
 		assert.Equal(t, int32(0), atomic.LoadInt32(&attemptCount), "should not attempt request when body too large")
+	})
+
+	t.Run("max buffer size without a limit keeps the whole body", func(t *testing.T) {
+		var bodies []string
+		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			bodies = append(bodies, string(body))
+			return &http.Response{StatusCode: 503}, nil
+		}}
+		req, err := http.NewRequest("POST", "http://example.com/", io.MultiReader(strings.NewReader("test body")))
+		require.NoError(t, err)
+
+		h := Retry(2, time.Millisecond, RetryBufferBodies(true), RetryMaxBufferSize(math.MaxInt64))(rmock)
+		_, err = h.RoundTrip(req)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"test body", "test body"}, bodies)
+	})
+
+	t.Run("cancelled request is not buffered", func(t *testing.T) {
+		rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200}, nil
+		}}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		body := &closeRecorder{Reader: iotest.ErrReader(errors.New("body was read"))}
+		req, err := http.NewRequestWithContext(ctx, "POST", "http://example.com/", body)
+		require.NoError(t, err)
+
+		_, err = Retry(3, time.Millisecond, RetryBufferBodies(true))(rmock).RoundTrip(req)
+		require.EqualError(t, err, "retry: context error: context canceled")
+		assert.Equal(t, 0, rmock.Calls())
+		assert.True(t, body.closed.Load())
 	})
 
 	t.Run("request body at max buffer size succeeds", func(t *testing.T) {

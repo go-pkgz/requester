@@ -687,12 +687,12 @@ func TestCache_SharedResponses(t *testing.T) {
 		}
 		h := Cache(CacheMethods("POST"), CacheWithBody)
 		for name, req := range map[string]*http.Request{
-			"read error":                   newRequest(iotest.ErrReader(errors.New("oh my")), -1),
 			"already read":                 newRequest(strings.NewReader(""), 4),
 			"already read in part":         newRequest(strings.NewReader("dy"), 4),
 			"already read, unknown length": newRequest(strings.NewReader(""), -1),
 		} {
-			_, bodyInKey := h(http.DefaultTransport).(*CacheMiddleware).makeKey(req)
+			_, bodyInKey, err := h(http.DefaultTransport).(*CacheMiddleware).makeKey(req)
+			require.NoError(t, err, name)
 			assert.False(t, bodyInKey, name)
 		}
 
@@ -776,6 +776,30 @@ func TestCache_ClosesRequestBody(t *testing.T) {
 			assert.True(t, body.closed.Load(), "%s, %d options", name, len(opts))
 		}
 	}
+}
+
+func TestCache_BodyReadError(t *testing.T) {
+	calls := 0
+	h := Cache(CacheMethods("POST"), CacheWithBody)(&mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	}})
+	req, err := http.NewRequest("POST", "http://example.com/", http.NoBody)
+	require.NoError(t, err)
+	resp, err := h.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	errRead := errors.New("oh my")
+	body := &closeRecorder{Reader: io.MultiReader(strings.NewReader("bo"), iotest.ErrReader(errRead))}
+	req, err = http.NewRequest("POST", "http://example.com/", body)
+	require.NoError(t, err)
+	resp, err = h.RoundTrip(req) //nolint:bodyclose // there is no response
+	require.ErrorIs(t, err, errRead)
+	require.EqualError(t, err, "cache: failed to read request body: oh my")
+	assert.Nil(t, resp, "not the stored response to the request without a body")
+	assert.True(t, body.closed.Load())
+	assert.Equal(t, 1, calls)
 }
 
 func TestCache_EmptyBody(t *testing.T) {

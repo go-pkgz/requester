@@ -121,7 +121,10 @@ func (c *CacheMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, nil
 	}
 
-	hash, bodyInKey := c.makeKey(req) // generate cache key based on request
+	hash, bodyInKey, err := c.makeKey(req) // generate cache key based on request
+	if err != nil {
+		return nil, err
+	}
 	key := cacheKey{hash: hash}
 	entry, found := c.local.get(key, c.ttl)
 
@@ -171,16 +174,18 @@ func (c *CacheMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // makeKey generates a cache key based on the request details, bodyInKey is false if the request has a body the key does
 // not include
-func (c *CacheMiddleware) makeKey(req *http.Request) (key string, bodyInKey bool) {
+func (c *CacheMiddleware) makeKey(req *http.Request) (key string, bodyInKey bool, err error) {
 	body, bodyInKey := "", req.Body == nil || req.Body == http.NoBody
 	if c.includeBody && !bodyInKey {
-		if b, err := io.ReadAll(req.Body); err == nil {
-			body = string(b)
-			// a request sent again can have nothing left to read, and the transport then sends the body from GetBody
-			bodyInKey = body != "" && (req.ContentLength <= 0 || int64(len(b)) == req.ContentLength)
-			_ = req.Body.Close()
-			req.Body = io.NopCloser(bytes.NewReader(b))
+		b, err := io.ReadAll(req.Body)
+		_ = req.Body.Close()
+		if err != nil {
+			return "", false, fmt.Errorf("cache: failed to read request body: %w", err)
 		}
+		req.Body = io.NopCloser(bytes.NewReader(b))
+		body = string(b)
+		// a request sent again can have nothing left to read, and the transport then sends the body from GetBody
+		bodyInKey = body != "" && (req.ContentLength <= 0 || int64(len(b)) == req.ContentLength)
 	}
 
 	headers := make(http.Header, len(c.headers))
@@ -189,7 +194,7 @@ func (c *CacheMiddleware) makeKey(req *http.Request) (key string, bodyInKey bool
 			headers[h] = vals
 		}
 	}
-	return hashRequest(req, body, headers), bodyInKey
+	return hashRequest(req, body, headers), bodyInKey, nil
 }
 
 // hashRequest makes a key of the method, URL and host of the request, the extra part and the headers.

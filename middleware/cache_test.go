@@ -426,21 +426,31 @@ func TestCache_Keys(t *testing.T) {
 		assert.Equal(t, 4, calls)
 	})
 
-	t.Run("opaque URLs of two servers with the same Host get different cache entries", func(t *testing.T) {
+	t.Run("opaque URLs of different requests get different cache entries", func(t *testing.T) {
 		calls := 0
 		h := Cache()(&mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
 			calls++
 			return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
 		}})
-		for _, addr := range []string{"http://one.example.com", "http://two.example.com", "http://one.example.com"} {
-			req, err := http.NewRequest("GET", addr, http.NoBody)
+		for _, tt := range []struct{ addr, opaque string }{
+			{"http://one.example.com/path", ""},
+			{"http://one.example.com/path", "//one.example.com/path"},
+			{"http://one.example.com/path", "/a%2Fb"},
+			{"http://two.example.com/path", "/a%2Fb"},
+			{"http://alice:1@one.example.com/path", "/a%2Fb"},
+			{"http://bob:2@one.example.com/path", "/a%2Fb"},
+		} {
+			req, err := http.NewRequest("GET", tt.addr, http.NoBody)
 			require.NoError(t, err)
-			req.Host, req.URL.Opaque = "example.com", "/a%2Fb"
-			resp, err := h.RoundTrip(req)
-			require.NoError(t, err)
-			require.NoError(t, resp.Body.Close())
+			req.Host, req.URL.Opaque = "example.com", tt.opaque
+			before := calls
+			for range 2 {
+				resp, err := h.RoundTrip(req)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+			}
+			assert.Equal(t, before+1, calls, "%s, opaque %q", tt.addr, tt.opaque)
 		}
-		assert.Equal(t, 2, calls)
 	})
 
 	t.Run("includes body in cache key when configured", func(t *testing.T) {

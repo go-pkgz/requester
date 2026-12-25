@@ -241,9 +241,12 @@ func hashRequest(req *http.Request, extra string, header http.Header) string {
 	}
 	sort.Strings(headers)
 
+	// a URL with an opaque part is written without the user and the host, so the opaque part goes in on its own
+	u := *req.URL
+	u.Opaque = ""
+
 	var sb strings.Builder
-	// an opaque URL is written without the address, so it goes in on its own
-	for _, part := range []string{req.Method, req.URL.String(), req.URL.Host, host, extra, strings.Join(headers, "")} {
+	for _, part := range []string{req.Method, u.String(), req.URL.Opaque, host, extra, strings.Join(headers, "")} {
 		fmt.Fprintf(&sb, "%d:%s", len(part), part)
 	}
 

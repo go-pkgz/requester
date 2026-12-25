@@ -169,7 +169,7 @@ By default, the cache key is generated using:
 - (Optional) **Headers** (if `CacheWithHeaders` is enabled)
 - (Optional) **Body** (if `CacheWithBody` is enabled)
 
-For example, enabling `CacheWithHeaders("Authorization")` will cache the same URL differently **for each unique Authorization token**.
+For example, enabling `CacheWithHeaders("Authorization")` will cache the same URL differently **for each unique Authorization token**. The key includes only headers set before the request reaches the cache, so list `Cache` before `BasicAuth`, `Header` and other middlewares adding headers.
 
 With `CacheWithBody`, a request with a body, other than `http.NoBody`, bypasses the cache if its `ContentLength` is positive and differs from the number of bytes read, or if nothing was read and `GetBody` is set. This can happen when the same request is sent again and its body was already read. Otherwise, if the length is unknown, the cache takes what is left of the body as the whole body.
 

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math/rand"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,6 +52,17 @@ func TestMaxConcurrentHandler(t *testing.T) {
 	assert.Equal(t, 100, rmock.Calls())
 }
 
+// canceledContext is canceled, and its parent is not
+type canceledContext struct{ context.Context }
+
+func (canceledContext) Err() error { return context.Canceled }
+
+func (canceledContext) Done() <-chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
 func TestMaxConcurrent_Advanced(t *testing.T) {
 
 	t.Run("context cancellation", func(t *testing.T) {
@@ -86,6 +99,66 @@ func TestMaxConcurrent_Advanced(t *testing.T) {
 		wg.Wait()
 
 		assert.LessOrEqual(t, active.Load(), int32(2))
+	})
+
+	t.Run("context canceled while waiting", func(t *testing.T) {
+		started, release := make(chan struct{}, 2), make(chan struct{})
+		rmock := &mocks.RoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+			started <- struct{}{}
+			<-release
+			return &http.Response{StatusCode: 200}, nil
+		}}
+		wrapped := MaxConcurrent(1)(rmock)
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequest("GET", "http://example.com/first", http.NoBody)
+			_, err := wrapped.RoundTrip(req)
+			assert.NoError(t, err)
+		}()
+		<-started
+
+		do := func(ctx context.Context) error {
+			body := &closeRecorder{Reader: strings.NewReader("body")}
+			req, err := http.NewRequestWithContext(ctx, "POST", "http://example.com/second", body)
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() {
+				client := http.Client{Transport: wrapped}
+				_, err := client.Do(req)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				assert.True(t, body.closed.Load(), "body closed")
+				return err
+			case <-time.After(5 * time.Second):
+				return errors.New("the request still waits after its context is done")
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		err := do(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		var urlErr *url.Error
+		require.ErrorAs(t, err, &urlErr)
+		assert.True(t, urlErr.Timeout(), "reported as a timeout")
+
+		cause := errors.New("some cause")
+		ctxCause, cancelCause := context.WithCancelCause(context.Background())
+		cancelCause(cause)
+		require.ErrorIs(t, do(ctxCause), cause)
+
+		ctxParent, cancelParent := context.WithCancel(context.Background())
+		defer cancelParent()
+		require.ErrorIs(t, do(canceledContext{ctxParent}), context.Canceled)
+
+		close(release)
+		wg.Wait()
+		assert.Equal(t, 1, rmock.Calls())
 	})
 
 	t.Run("stress test", func(t *testing.T) {

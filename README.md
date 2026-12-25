@@ -68,7 +68,7 @@ rq := requester.New(http.Client{}, middleware.SecretHeader("X-Auth", "123456789"
 ```
 ### MaxConcurrent middleware
 
-`MaxConcurrent` middleware can be used to limit the concurrency of a given requester and limit overall concurrency for multiple requesters. For the first case, `MaxConcurrent(N)` should be created in the requester chain of middlewares. For example, `rq := requester.New(http.Client{Timeout: 3 * time.Second}, middleware.MaxConcurrent(8))`. To make it global, `MaxConcurrent` should be created once, outside the chain, and passed into each requester. For example:
+`MaxConcurrent` middleware can be used to limit the concurrency of a given requester and limit overall concurrency for multiple requesters. A request above the limit waits until another one gets its response or fails, or until its own context is canceled, which includes the timeout of the client. Reading the body of a response is not limited, unless a middleware listed before `MaxConcurrent` reads it, as `Cache` does. For the first case, `MaxConcurrent(N)` should be created in the requester chain of middlewares. For example, `rq := requester.New(http.Client{Timeout: 3 * time.Second}, middleware.MaxConcurrent(8))`. To make it global, `MaxConcurrent` should be created once, outside the chain, and passed into each requester. For example:
 
 ```go
 mc := middleware.MaxConcurrent(16)
@@ -239,8 +239,6 @@ logging options:
 
 Note: If logging is allowed, it will log the URL, method, and may log headers and the request body. It may affect application security. For example, if a request passes some sensitive information as part of the body or header. In this case, consider turning logging off or providing your own logger to suppress all that you need to hide.
 
-
-If the request is limited, it will wait till the limit is released.
 
 ### Cache middleware interface
 

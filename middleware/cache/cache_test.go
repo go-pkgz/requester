@@ -3,6 +3,7 @@ package cache
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -244,32 +245,6 @@ func TestMiddleware_EdgeCases(t *testing.T) {
 		assert.NotNil(t, resp)
 	})
 
-	t.Run("large body", func(t *testing.T) {
-		c := New(nil, KeyWithBody)
-		originalBody := strings.Repeat("a", maxBodySize-1)
-		body := bytes.NewBufferString(originalBody)
-		req, err := http.NewRequest("POST", "http://example.com", body)
-		require.NoError(t, err)
-		key, err := c.extractCacheKey(req)
-		require.NoError(t, err)
-		assert.NotEmpty(t, key)
-
-		// verify key was generated with truncated body but original body is still readable
-		data, err := io.ReadAll(req.Body)
-		require.NoError(t, err)
-		assert.Equal(t, originalBody, string(data))
-
-		// get key again with same input
-		body = bytes.NewBufferString(originalBody)
-		req, err = http.NewRequest("POST", "http://example.com", body)
-		require.NoError(t, err)
-		key2, err := c.extractCacheKey(req)
-		require.NoError(t, err)
-
-		// verify keys match even with truncated bodies
-		assert.Equal(t, key, key2, "keys should match for same content even if truncated")
-	})
-
 	t.Run("body read error", func(t *testing.T) {
 		c := New(nil, KeyWithBody)
 		errReader := &errorReader{err: errors.New("read error")}
@@ -278,6 +253,7 @@ func TestMiddleware_EdgeCases(t *testing.T) {
 		_, err = c.extractCacheKey(req)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "read error")
+		assert.True(t, errReader.closed)
 	})
 
 	t.Run("body and headers", func(t *testing.T) {
@@ -301,8 +277,75 @@ func TestMiddleware_EdgeCases(t *testing.T) {
 	})
 }
 
+func TestMiddleware_KeyWithBody(t *testing.T) {
+	var sizes []int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		if r.URL.Path == "/empty" {
+			_, err = fmt.Fprintf(w, "length %d, encoding %v", r.ContentLength, r.TransferEncoding)
+			assert.NoError(t, err)
+			return
+		}
+		sizes = append(sizes, len(body))
+		_, err = w.Write(body[len(body)-1:])
+		assert.NoError(t, err)
+	}))
+	defer ts.Close()
+
+	stored := map[string]any{}
+	svc := ServiceFunc(func(key string, fn func() (any, error)) (any, error) {
+		if _, found := stored[key]; !found {
+			val, err := fn()
+			if err != nil {
+				return nil, err
+			}
+			stored[key] = val
+		}
+		return stored[key], nil
+	})
+	client := http.Client{Transport: New(svc, Methods("POST"), KeyWithBody).Middleware(http.DefaultTransport)}
+
+	t.Run("empty body", func(t *testing.T) {
+		resp, err := client.Post(ts.URL+"/empty", "text/plain", http.NoBody)
+		require.NoError(t, err)
+		data, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		assert.Equal(t, "length 0, encoding []", string(data))
+	})
+
+	for _, size := range []int{1, 16 * 1024, 16*1024 + 1, 100_000} {
+		for _, chunked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("size %d, chunked %v", size, chunked), func(t *testing.T) {
+				clear(stored)
+				sizes = nil
+				for _, last := range []string{"x", "y", "x"} { // the third request is the same as the first one
+					var body io.Reader = strings.NewReader(strings.Repeat("a", size-1) + last)
+					if chunked {
+						body = io.MultiReader(body) // hides the length
+					}
+					resp, err := client.Post(ts.URL, "text/plain", body)
+					require.NoError(t, err)
+					data, err := io.ReadAll(resp.Body)
+					require.NoError(t, err)
+					require.NoError(t, resp.Body.Close())
+					assert.Equal(t, last, string(data))
+				}
+				assert.Equal(t, []int{size, size}, sizes, "the whole body is sent, the third response is from the cache")
+			})
+		}
+	}
+}
+
 type errorReader struct {
-	err error
+	err    error
+	closed bool
+}
+
+func (e *errorReader) Close() error {
+	e.closed = true
+	return nil
 }
 
 func (e *errorReader) Read(_ []byte) (n int, err error) {

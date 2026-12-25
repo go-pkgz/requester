@@ -33,8 +33,6 @@ type Middleware struct {
 	dbg bool
 }
 
-const maxBodySize = 1024 * 16
-
 // Service defines loading cache interface to be used for caching, matching github.com/go-pkgz/lcw interface
 type Service interface {
 	Get(key string, fn func() (any, error)) (any, error)
@@ -96,14 +94,14 @@ func (m *Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 
 func (m *Middleware) extractCacheKey(req *http.Request) (key string, err error) {
 	bodyKey := func() (string, error) {
-		if req.Body == nil {
+		if req.Body == nil || req.Body == http.NoBody {
 			return "", nil
 		}
-		reqBody, e := io.ReadAll(io.LimitReader(req.Body, maxBodySize))
+		reqBody, e := io.ReadAll(req.Body)
+		_ = req.Body.Close()
 		if e != nil {
 			return "", fmt.Errorf("cache: failed to read body: %w", e)
 		}
-		_ = req.Body.Close()
 		req.Body = io.NopCloser(bytes.NewReader(reqBody))
 		return string(reqBody), nil
 	}

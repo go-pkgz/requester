@@ -119,108 +119,34 @@ func TestRetry_BasicBehavior(t *testing.T) {
 
 func TestRetry_BackoffStrategies(t *testing.T) {
 	tests := []struct {
-		name        string
-		backoff     BackoffType
-		minDuration time.Duration
-		maxDuration time.Duration
+		name   string
+		opts   []RetryOption
+		delays []int // in milliseconds, before each retry
 	}{
-		{
-			name:        "constant backoff",
-			backoff:     BackoffConstant,
-			minDuration: 3 * time.Millisecond,  // 1ms * 3
-			maxDuration: 15 * time.Millisecond, // increased buffer for CI environments
-		},
-		{
-			name:        "linear backoff",
-			backoff:     BackoffLinear,
-			minDuration: 6 * time.Millisecond,  // 1ms + 2ms + 3ms
-			maxDuration: 20 * time.Millisecond, // increased buffer for CI environments
-		},
-		{
-			name:        "exponential backoff",
-			backoff:     BackoffExponential,
-			minDuration: 7 * time.Millisecond,  // 1ms + 2ms + 4ms
-			maxDuration: 25 * time.Millisecond, // increased buffer for CI environments
-		},
+		{name: "constant backoff", opts: []RetryOption{RetryWithBackoff(BackoffConstant)}, delays: []int{10, 10, 10, 10}},
+		{name: "linear backoff", opts: []RetryOption{RetryWithBackoff(BackoffLinear)}, delays: []int{10, 20, 30, 40}},
+		{name: "exponential backoff", opts: []RetryOption{RetryWithBackoff(BackoffExponential)}, delays: []int{10, 20, 40, 80}},
+		{name: "max delay limits backoff", opts: []RetryOption{RetryWithBackoff(BackoffExponential), RetryMaxDelay(15 * time.Millisecond)},
+			delays: []int{10, 15, 15, 15}},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var attemptCount int32
-			rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-				count := atomic.AddInt32(&attemptCount, 1)
-				if count < 4 {
-					return &http.Response{StatusCode: 503}, nil
-				}
-				return &http.Response{StatusCode: 200}, nil
-			}}
-
-			start := time.Now()
-			h := Retry(4, time.Millisecond, RetryWithBackoff(tt.backoff))(rmock)
-			req, err := http.NewRequest("GET", "http://example.com/", http.NoBody)
-			require.NoError(t, err)
-
-			resp, err := h.RoundTrip(req)
-			duration := time.Since(start)
-
-			require.NoError(t, err)
-			assert.Equal(t, 200, resp.StatusCode)
-			assert.Equal(t, int32(4), atomic.LoadInt32(&attemptCount))
-			assert.GreaterOrEqual(t, duration, tt.minDuration)
-			assert.LessOrEqual(t, duration, tt.maxDuration)
+			h := Retry(5, 10*time.Millisecond, append(tt.opts, RetryWithJitter(0))...)(nil).(*RetryMiddleware)
+			for i, delay := range tt.delays {
+				assert.Equal(t, time.Duration(delay)*time.Millisecond, h.calcDelay(i+1), "retry %d", i+1)
+			}
 		})
 	}
 
-	t.Run("max delay limits backoff", func(t *testing.T) {
-		var attemptCount int32
-		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			atomic.AddInt32(&attemptCount, 1)
-			return &http.Response{StatusCode: 503}, nil
-		}}
-
-		start := time.Now()
-		h := Retry(3, 10*time.Millisecond,
-			RetryMaxDelay(15*time.Millisecond),
-			RetryWithBackoff(BackoffExponential),
-		)(rmock)
-		req, err := http.NewRequest("GET", "http://example.com/", http.NoBody)
-		require.NoError(t, err)
-
-		_, _ = h.RoundTrip(req)
-		duration := time.Since(start)
-
-		// with exponential backoff and 10ms initial delay, without max delay
-		// it would be 10ms + 20ms + 40ms = 70ms, but with max delay of 15ms
-		// it should be 10ms + 15ms + 15ms = 40ms
-		assert.Less(t, duration, 50*time.Millisecond)
-	})
-
 	t.Run("jitter factor affects delay", func(t *testing.T) {
-		var callTimes []time.Time
-		rmock := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
-			callTimes = append(callTimes, time.Now())
-			return &http.Response{StatusCode: 503}, nil
-		}}
-
-		h := Retry(3, 10*time.Millisecond,
-			RetryWithJitter(0.5),
-			RetryWithBackoff(BackoffConstant),
-		)(rmock)
-		req, err := http.NewRequest("GET", "http://example.com/", http.NoBody)
-		require.NoError(t, err)
-
-		_, _ = h.RoundTrip(req)
-
-		require.Greater(t, len(callTimes), 2)
-		delay1 := callTimes[1].Sub(callTimes[0])
-		delay2 := callTimes[2].Sub(callTimes[1])
-		// with 0.5 jitter and 10ms delay, delays should be different
-		assert.NotEqual(t, delay1, delay2)
-		// but both should be in range 5ms-15ms (10ms ±50%)
-		assert.Greater(t, delay1, 5*time.Millisecond)
-		assert.Less(t, delay1, 15*time.Millisecond)
-		assert.Greater(t, delay2, 5*time.Millisecond)
-		assert.Less(t, delay2, 15*time.Millisecond)
+		h := Retry(3, 10*time.Millisecond, RetryWithJitter(0.5), RetryWithBackoff(BackoffConstant))(nil).(*RetryMiddleware)
+		delays := map[time.Duration]bool{}
+		for range 100 {
+			delay := h.calcDelay(1)
+			assert.InDelta(t, 10*time.Millisecond, delay, float64(2500*time.Microsecond), "half of the factor in each direction")
+			delays[delay] = true
+		}
+		assert.Greater(t, len(delays), 1, "delays should be different")
 	})
 
 	t.Run("verifies retry actually introduces delay", func(t *testing.T) {
@@ -245,12 +171,9 @@ func TestRetry_BackoffStrategies(t *testing.T) {
 		assert.Equal(t, 200, resp.StatusCode)
 		assert.Equal(t, int32(4), atomic.LoadInt32(&attemptCount))
 
-		// expected delay: 5ms + 10ms + 20ms = 35ms (exponential backoff)
-		expectedMin := 30 * time.Millisecond
-		expectedMax := 60 * time.Millisecond // increased buffer for CI environments
-
-		assert.Greater(t, duration, expectedMin, "retries should introduce actual delay")
-		assert.LessOrEqual(t, duration, expectedMax, "delay should not exceed expected range")
+		// expected delay: 5ms + 10ms + 20ms = 35ms (exponential backoff), 10% jitter takes off up to 5%.
+		// there is no upper limit, a busy machine can take any time
+		assert.Greater(t, duration, 33*time.Millisecond, "retries should introduce actual delay")
 	})
 }
 

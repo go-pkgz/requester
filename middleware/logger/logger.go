@@ -67,6 +67,11 @@ func (m Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 					bodyLog = bodyLog[:1024] + "..."
 				}
 				bodyLog = strings.ReplaceAll(bodyLog, "\n", " ")
+			} else { // the next round tripper gets what was read and the error, the original body may not return it again
+				req.Body = struct {
+					io.Reader
+					io.Closer
+				}{io.MultiReader(bytes.NewReader(body), errReader{e}), req.Body}
 			}
 		}
 		if bodyLog != "" {
@@ -82,6 +87,11 @@ func (m Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 	}
 	return middleware.RoundTripperFunc(fn)
 }
+
+// errReader returns the error on every Read
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
 // Prefix sets logging prefix for each line
 func Prefix(prefix string) func(m *Middleware) {

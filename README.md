@@ -260,7 +260,7 @@ example: `cache.New(lruCache, cache.Methods("GET", "POST"), cache.KeyFunc(func(r
 
 ### Repeater middleware interface
 
-`Repeater` expects a single method interface `Do(ctx context.Context, fun func() error, errs ...error) (err error)`. [repeater](https://github.com/go-pkgz/repeater) can be used directly.
+`Repeater` expects a single method interface `Do(ctx context.Context, fun func() error, errs ...error) (err error)`. [repeater](https://github.com/go-pkgz/repeater) can be used directly by a client that sends one request at a time. In v2, a `Repeater` is not safe for concurrent use. For concurrent requests, pass a wrapper whose `Do` method creates a new `Repeater` for each call.
 
 By default, the repeater will retry on any error and any status code >= 400. However, the user can pass `failOnCodes` to explicitly define which status codes, besides transport errors, should be retried. For example: `Repeater(repeaterSvc, 500, 400)` repeats requests on transport errors and on 500 and 400 statuses only.
 

@@ -7,10 +7,11 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/go-pkgz/requester/middleware/internal/cachekey"
 )
 
 // CacheEntry represents a cached response with metadata
@@ -116,24 +117,29 @@ func (c *CacheMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 		return c.send(req)
 	}
 
-	hash, bodyInKey, err := c.makeKey(req) // generate cache key based on request
+	bodyKey, cacheable, err := cachekey.ReadBody(req, c.includeBody)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("cache: failed to read request body: %w", err)
 	}
-	// the body was already read, the key can be the one of another request. If the length is unknown and nothing was read,
-	// the key of an empty body is wrong only if GetBody can restore the body for a retry
-	if c.includeBody && !bodyInKey && (req.ContentLength > 0 || req.GetBody != nil) {
+	if !cacheable {
 		return c.send(req)
 	}
-	key := cacheKey{hash: hash}
+
+	var selectedHeaders string
+	if len(c.headers) > 0 {
+		selectedHeaders = cachekey.Headers(req.Header, c.headerAllowed)
+	}
+	key := cacheKey{hash: hashRequest(req, bodyKey, selectedHeaders)}
 	entry, found := c.local.get(key, c.ttl)
 
-	// a response can go to another chain only if both send the same request over the same transport. Another middleware
-	// or transport below could add a credential or change the request in another way, and the cache would not see it
+	// a middleware below the cache could add credentials. Share only over a direct transport,
+	// with all headers and either no body or a nonempty body in the key.
 	transport, direct := c.next.(*http.Transport)
-	shareable := direct && bodyInKey
-	sharedKey := cacheKey{transport: transport, hash: hashRequest(req, hash, req.Header)}
+	shareable := direct && (req.Body == nil || req.Body == http.NoBody || bodyKey != "")
+	var sharedKey cacheKey
 	if !found && shareable {
+		allHeaders := cachekey.Headers(req.Header, nil)
+		sharedKey = cacheKey{transport: transport, hash: hashRequest(req, key.hash, allHeaders)}
 		entry, found = c.shared.get(sharedKey, c.ttl)
 	}
 
@@ -151,7 +157,7 @@ func (c *CacheMiddleware) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	// a nil body is left to http.Client, which rejects one with a positive length except for HEAD
-	if !c.shouldCache(resp.StatusCode) || resp.Body == nil {
+	if !slices.Contains(c.allowedCodes, resp.StatusCode) || resp.Body == nil {
 		return resp, nil
 	}
 
@@ -195,67 +201,21 @@ func forOneClient(header http.Header) bool {
 	return false
 }
 
-// makeKey generates a cache key based on the request details, bodyInKey is false if the request has a body the key does
-// not include
-func (c *CacheMiddleware) makeKey(req *http.Request) (key string, bodyInKey bool, err error) {
-	body, bodyInKey := "", req.Body == nil || req.Body == http.NoBody
-	if c.includeBody && !bodyInKey {
-		b, err := io.ReadAll(req.Body)
-		_ = req.Body.Close()
-		if err != nil {
-			return "", false, fmt.Errorf("cache: failed to read request body: %w", err)
-		}
-		req.Body = io.NopCloser(bytes.NewReader(b))
-		body = string(b)
-		// a request sent again can have nothing left to read, and the transport can then send the body from GetBody
-		bodyInKey = body != "" && (req.ContentLength <= 0 || int64(len(b)) == req.ContentLength)
-	}
-
-	headers := make(http.Header, len(c.headers))
-	for name, vals := range req.Header { // a name set directly in the map can be in any case
-		if slices.ContainsFunc(c.headers, func(h string) bool { return strings.EqualFold(h, name) }) {
-			headers[name] = vals
-		}
-	}
-	return hashRequest(req, body, headers), bodyInKey, nil
+func (c *CacheMiddleware) headerAllowed(name string) bool {
+	// a name set directly in the map can be in any case
+	return slices.ContainsFunc(c.headers, func(h string) bool { return strings.EqualFold(h, name) })
 }
 
-// hashRequest makes a key of the request, the extra part and the headers. every part goes in as a length-prefixed
-// field, so a value of one part can't be read as another one
-func hashRequest(req *http.Request, extra string, header http.Header) string {
-	// req.Host overrides the URL host on the wire, responses from different virtual hosts must not share an entry
-	host := req.Host
-	if host == "" {
-		host = req.URL.Host
-	}
-
-	headers := make([]string, 0, len(header))
-	for name, vals := range header {
-		var hb strings.Builder
-		fmt.Fprintf(&hb, "%d:%s", len(name), name)
-		for _, v := range vals {
-			fmt.Fprintf(&hb, "%d:%s", len(v), v)
-		}
-		// the whole record is length-prefixed too, a multi-valued header can't look like several headers
-		headers = append(headers, fmt.Sprintf("%d:%s", hb.Len(), hb.String()))
-	}
-	sort.Strings(headers)
-
-	// a URL with an opaque part is written without the user and the host, so the opaque part goes in on its own
-	u := *req.URL
-	u.Opaque = ""
-
+// hashRequest length-prefixes each field so a value can't be read as part of another field.
+func hashRequest(req *http.Request, extra, headers string) string {
+	plain, opaque := cachekey.URL(req.URL)
 	var sb strings.Builder
-	for _, part := range []string{req.Method, u.String(), req.URL.Opaque, host, extra, strings.Join(headers, "")} {
+	for _, part := range []string{req.Method, plain, opaque, cachekey.Host(req), extra, headers} {
 		fmt.Fprintf(&sb, "%d:%s", len(part), part)
 	}
 
 	hash := sha256.Sum256([]byte(sb.String()))
 	return fmt.Sprintf("%x", hash)
-}
-
-func (c *CacheMiddleware) shouldCache(code int) bool {
-	return slices.Contains(c.allowedCodes, code)
 }
 
 // Cache creates caching middleware with provided options. Every client the middleware is used in keeps the responses

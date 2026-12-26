@@ -765,25 +765,36 @@ func TestCache_SharedResponses(t *testing.T) {
 	})
 
 	t.Run("body that is not complete", func(t *testing.T) {
-		newRequest := func(body io.Reader, length int64) *http.Request {
-			req, err := http.NewRequest("POST", ts.URL, io.NopCloser(body))
+		newRequest := func(body string, length int64) *http.Request {
+			req, err := http.NewRequest("POST", ts.URL, io.NopCloser(strings.NewReader(body)))
 			require.NoError(t, err)
 			req.ContentLength = length
 			return req
 		}
 		h := Cache(CacheMethods("POST"), CacheWithBody)
-		for name, req := range map[string]*http.Request{
-			"already read":                 newRequest(strings.NewReader(""), 4),
-			"already read in part":         newRequest(strings.NewReader("dy"), 4),
-			"already read, unknown length": newRequest(strings.NewReader(""), -1),
+		for _, tt := range []struct {
+			name, body string
+			length     int64
+			calls      int
+		}{
+			{"already read", "", 4, 2},
+			{"already read in part", "dy", 4, 2},
+			{"already read, unknown length", "", -1, 1},
 		} {
-			_, bodyInKey, err := h(http.DefaultTransport).(*CacheMiddleware).makeKey(req)
-			require.NoError(t, err, name)
-			assert.False(t, bodyInKey, name)
+			next := &mocks.RoundTripper{RoundTripFunc: func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: http.NoBody}, r.Body.Close()
+			}}
+			client := h(next)
+			for range 2 {
+				resp, err := client.RoundTrip(newRequest(tt.body, tt.length))
+				require.NoError(t, err, tt.name)
+				require.NoError(t, resp.Body.Close())
+			}
+			assert.Equal(t, tt.calls, next.Calls(), tt.name)
 		}
 
 		assert.Equal(t, 1, run(t, []call{post("")}, func() http.RoundTripper { return h(http.DefaultTransport) }))
-		resp, err := h(http.DefaultTransport).RoundTrip(newRequest(strings.NewReader(""), -1))
+		resp, err := h(http.DefaultTransport).RoundTrip(newRequest("", -1))
 		require.NoError(t, err)
 		require.NoError(t, resp.Body.Close())
 		assert.EqualValues(t, 2, calls.Load(), "the response to the request without a body is not used")

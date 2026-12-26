@@ -164,6 +164,46 @@ func Test_extractCacheKey(t *testing.T) {
 
 }
 
+// A persistent cache needs the same keys across upgrades.
+func TestMiddleware_PersistentKeys(t *testing.T) {
+	tests := []struct {
+		name, method string
+		headers      http.Header
+		body, opaque string
+		opts         []func(*Middleware)
+		want         string
+	}{
+		{name: "plain GET", method: "GET",
+			want: "4ab1b8866025cb275a48eef0f40aa7fe3b71cf8b019188d036cc0220a03fb05f"},
+		{name: "headers", method: "GET", headers: http.Header{"X-Id": {"a", "b"}, "Y": {"c"}, "Z": {"not in the key"}},
+			opts: []func(*Middleware){KeyWithHeadersIncluded("x-id", "y"), KeyWithHeadersExcluded("Y")},
+			want: "def58d7ada18e9149e22b79f29c9de7610bedabc07890a46bf4042d9a42f097e"},
+		{name: "body", method: "POST", body: "hello", opts: []func(*Middleware){Methods("post"), KeyWithBody},
+			want: "ebbc7926b023b253f71c96c70d7b1aab60075cfe5a43f86de4af39518062cb11"},
+		{name: "opaque URL", method: "GET", opaque: "/a%2Fb",
+			want: "76228d616a82a51f49ada0f4389b11421367b5f94102cdd783a5de207eaeecd3"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got string
+			svc := ServiceFunc(func(key string, _ func() (any, error)) (any, error) {
+				got = key
+				return []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), nil
+			})
+			req, err := http.NewRequest(tt.method, "http://example.com/data", strings.NewReader(tt.body))
+			require.NoError(t, err)
+			req.Header, req.URL.Opaque = tt.headers, tt.opaque
+			next := middleware.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("unexpected cache bypass")
+			})
+			resp, err := New(svc, tt.opts...).Middleware(next).RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestMiddleware_Handle(t *testing.T) {
 	cacheMock := mocks.CacheSvc{GetFunc: func(_ string, fn func() (any, error)) (any, error) {
 		return fn()
@@ -435,6 +475,7 @@ func TestMiddleware_ClosesUnsentBody(t *testing.T) {
 	}{
 		{name: "hit with default key", svc: hit, opts: []func(m *Middleware){Methods("POST")}},
 		{name: "hit with key func", svc: hit, opts: []func(m *Middleware){Methods("POST"), keyFunc}},
+		{name: "key func skips body", svc: hit, opts: []func(m *Middleware){Methods("POST"), KeyWithBody, keyFunc}},
 		{name: "service error", svc: failed, opts: []func(m *Middleware){Methods("POST")}, wantErr: "cache error"},
 	}
 

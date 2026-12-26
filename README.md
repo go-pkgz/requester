@@ -249,7 +249,7 @@ Several options define what part of the request will be used for the key:
 -  `KeyWithHeaders` - adds all headers to a key
 -  `KeyWithHeadersIncluded(headers ...string)` - adds only requested headers
 -  `KeyWithHeadersExcluded(headers ...string)` - adds all headers except the listed ones
--  `KeyWithBody` - reads the entire request body into memory before sending the request and includes it in the cache key, not suitable for endless streams
+-  `KeyWithBody` - reads the entire request body into memory before sending the request and includes it in the cache key, not suitable for endless streams. A request with a body, other than `http.NoBody`, bypasses the cache if its `ContentLength` is positive and differs from the number of bytes read, or if nothing was read and `GetBody` is set. This can happen when the same request is sent again
 -  `KeyFunc` - any custom logic provided by the caller, replaces the default key
 
 example: `cache.New(lruCache, cache.Methods("GET", "POST"), cache.KeyFunc(func(r *http.Request) string { return r.Method + r.URL.String() }))`

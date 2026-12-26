@@ -66,9 +66,12 @@ func (m *Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 			return next.RoundTrip(req)
 		}
 
-		key, e := m.extractCacheKey(req)
+		key, cacheable, e := m.extractCacheKey(req)
 		if e != nil {
 			return nil, fmt.Errorf("cache key: %w", e)
+		}
+		if !cacheable {
+			return next.RoundTrip(req)
 		}
 
 		sent := false
@@ -112,23 +115,23 @@ func (m *Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 	return middleware.RoundTripperFunc(fn)
 }
 
-func (m *Middleware) extractCacheKey(req *http.Request) (key string, err error) {
-	bodyKey := func() (string, error) {
-		if req.Body == nil || req.Body == http.NoBody {
-			return "", nil
-		}
-		reqBody, e := io.ReadAll(req.Body)
+// extractCacheKey makes a key of the request, cacheable is false if the body looks already read and the key can be the one
+// of another request
+func (m *Middleware) extractCacheKey(req *http.Request) (key string, cacheable bool, err error) {
+	bkey := ""
+	if m.keyComponents.body && m.keyFunc == nil && req.Body != nil && req.Body != http.NoBody {
+		body, e := io.ReadAll(req.Body)
 		_ = req.Body.Close()
 		if e != nil {
-			return "", fmt.Errorf("cache: failed to read body: %w", e)
+			return "", false, fmt.Errorf("cache: failed to read body: %w", e)
 		}
-		req.Body = io.NopCloser(bytes.NewReader(reqBody))
-		return string(reqBody), nil
-	}
-
-	bkey := ""
-	if m.keyComponents.body && m.keyFunc == nil {
-		bkey, err = bodyKey()
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		bkey = string(body)
+		// with an unknown length and nothing read, the transport or a retry can still send a body from GetBody
+		partial := req.ContentLength > 0 && int64(len(body)) != req.ContentLength
+		if partial || (bkey == "" && req.GetBody != nil) {
+			return "", false, nil
+		}
 	}
 
 	hkey := ""
@@ -159,18 +162,27 @@ func (m *Middleware) extractCacheKey(req *http.Request) (key string, err error) 
 	if m.keyFunc != nil {
 		key = m.keyFunc(req)
 	} else {
+		// a URL with an opaque part is written without the user and the host, so the opaque part goes in on its own.
+		// only such a URL adds a part, the keys of other URLs in a persistent cache stay valid
+		u := *req.URL
+		u.Opaque = ""
+		fields := []string{u.String(), host, req.Method, hkey, bkey}
+		if req.URL.Opaque != "" {
+			fields = append(fields, req.URL.Opaque)
+		}
+
 		// every part goes in as a length-prefixed field, so a value of one part can't be read as another one
-		parts := make([]string, 0, 5)
-		for _, part := range []string{req.URL.String(), host, req.Method, hkey, bkey} {
+		parts := make([]string, 0, len(fields))
+		for _, part := range fields {
 			parts = append(parts, fmt.Sprintf("%d:%s", len(part), part))
 		}
 		key = strings.Join(parts, "##")
 	}
 	if m.dbg { // dbg for testing only, keeps the key human-readable
-		return key, nil
+		return key, true, nil
 	}
 
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(key))), err
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(key))), true, nil
 }
 
 func (m *Middleware) headerAllowed(key string) bool {

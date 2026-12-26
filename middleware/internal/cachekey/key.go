@@ -12,11 +12,16 @@ import (
 )
 
 // ReadBody returns the body for the key and puts it back into the request. A body that is not included, nil or http.NoBody
-// is not read and stays cacheable. For any other body, cacheable is false if ContentLength is positive and differs from the
-// number of bytes read, or if nothing was read and GetBody is set.
+// is not read and stays cacheable. For any other body, cacheable is false if the request is already canceled, if
+// ContentLength is positive and differs from the number of bytes read, or if nothing was read and GetBody is set.
 func ReadBody(req *http.Request, include bool) (body string, cacheable bool, err error) {
 	if !include || req.Body == nil || req.Body == http.NoBody {
 		return "", true, nil
+	}
+	select {
+	case <-req.Context().Done(): // reading the body of a canceled request may block
+		return "", false, nil
+	default:
 	}
 	b, err := io.ReadAll(req.Body)
 	_ = req.Body.Close()

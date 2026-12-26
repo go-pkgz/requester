@@ -899,6 +899,18 @@ func TestCache_BodyReadError(t *testing.T) {
 	assert.Equal(t, 1, calls)
 }
 
+func TestCache_CanceledRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	body := &closeRecorder{Reader: iotest.ErrReader(errors.New("body was read"))}
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://example.com/", body)
+	require.NoError(t, err)
+
+	_, err = Cache(CacheMethods("POST"), CacheWithBody)(http.DefaultTransport).RoundTrip(req)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.True(t, body.closed.Load())
+}
+
 func TestCache_BodyAlreadyRead(t *testing.T) {
 	newRequest := func(body string, read int) *http.Request {
 		req, err := http.NewRequest("POST", "http://example.com/", strings.NewReader(body))

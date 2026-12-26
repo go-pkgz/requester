@@ -2,6 +2,7 @@ package cache
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -496,6 +497,19 @@ func TestMiddleware_ClosesUnsentBody(t *testing.T) {
 			assert.Equal(t, http.StatusOK, resp.StatusCode)
 		})
 	}
+}
+
+func TestMiddleware_CanceledRequest(t *testing.T) {
+	svc := ServiceFunc(func(_ string, fn func() (any, error)) (any, error) { return fn() })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	body := &errorReader{err: errors.New("body was read")}
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://example.com", body)
+	require.NoError(t, err)
+
+	_, err = New(svc, Methods("POST"), KeyWithBody).Middleware(http.DefaultTransport).RoundTrip(req)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.True(t, body.closed)
 }
 
 func TestMiddleware_NilResponseBody(t *testing.T) {

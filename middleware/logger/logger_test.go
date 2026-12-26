@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -280,4 +281,59 @@ func TestMiddleware_NoBody(t *testing.T) {
 			assert.Contains(t, line, "GET http://example.com/blah,  body: , time: ")
 		})
 	}
+}
+
+func TestMiddleware_BodyReadError(t *testing.T) {
+	t.Run("the request fails", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+		}))
+		defer ts.Close()
+
+		req, err := http.NewRequest("POST", ts.URL, &brokenBody{data: "abc"})
+		require.NoError(t, err)
+		client := http.Client{Transport: New(Func(t.Logf), WithBody).Middleware(http.DefaultTransport)}
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
+
+	t.Run("the next round tripper gets the same body", func(t *testing.T) {
+		body := &brokenBody{data: "abc"}
+		next := middleware.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			data, err := io.ReadAll(req.Body)
+			assert.Equal(t, "abc", string(data))
+			assert.False(t, body.closed)
+			require.NoError(t, req.Body.Close())
+			assert.True(t, body.closed)
+			return nil, fmt.Errorf("read body: %w", err)
+		})
+
+		req, err := http.NewRequest("POST", "http://example.com", body)
+		require.NoError(t, err)
+		_, err = New(Func(t.Logf), WithBody).Middleware(next).RoundTrip(req)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
+}
+
+// brokenBody returns the error once and io.EOF after it, like the body of an incoming request when its client disconnects
+type brokenBody struct {
+	data   string
+	done   bool
+	closed bool
+}
+
+func (b *brokenBody) Read(p []byte) (int, error) {
+	if b.done {
+		return 0, io.EOF
+	}
+	b.done = true
+	return copy(p, b.data), io.ErrUnexpectedEOF
+}
+
+func (b *brokenBody) Close() error {
+	b.closed = true
+	return nil
 }

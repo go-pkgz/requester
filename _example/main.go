@@ -25,7 +25,7 @@ func main() {
 	ts := startTestServer()
 	defer ts.Close()
 
-	// start another test server returning 500 status on 5 first calls, for repeater demo
+	// start another test server returning 500 status on 4 first calls, for repeater demo
 	tsRep := startTestServerFailedFirst()
 	defer tsRep.Close()
 
@@ -107,7 +107,7 @@ func requestWithCache(ts *httptest.Server) {
 	}
 
 	// create cache middleware, allowing GET and POST responses caching
-	// by default, caching key made from request's URL
+	// by default, caching key made from the request's URL, host and method
 	cmw := cache.New(cacheService, cache.Methods("GET", "POST"))
 
 	// make requester with caching middleware and logger
@@ -242,7 +242,7 @@ func startTestServerFailedFirst() *httptest.Server {
 		log.Printf("request: %+v (%d)", r, c)                        //nolint:gosec // demo server logging requests it serves to itself
 		time.Sleep(time.Duration(rand.IntN(100)) * time.Millisecond) //nolint:gosec // simulate random network latency
 
-		if atomic.AddInt32(&n, 1) < 5 { // fail 5 first requests
+		if atomic.AddInt32(&n, 1) < 5 { // fail 4 first requests
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}

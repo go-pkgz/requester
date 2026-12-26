@@ -34,8 +34,6 @@ const (
 // - If body buffering is enabled with RetryBufferBodies(true), bodies up to maxBufferSize are buffered
 //
 // Default configuration:
-//   - 3 attempts
-//   - Initial delay: 100ms
 //   - Max delay: 30s
 //   - Exponential backoff
 //   - 10% jitter

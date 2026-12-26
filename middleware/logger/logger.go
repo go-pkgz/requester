@@ -108,7 +108,7 @@ type Service interface {
 // Func type is an adapter to allow the use of ordinary functions as Service.
 type Func func(format string, args ...any)
 
-// Logf calls f(id)
+// Logf calls f(format, args...)
 func (f Func) Logf(format string, args ...any) { f(format, args...) }
 
 // Std logger sends to std default logger directly

@@ -41,13 +41,13 @@ type Service interface {
 // ServiceFunc is an adapter to allow the use of an ordinary functions as the loading cache.
 type ServiceFunc func(key string, fn func() (any, error)) (any, error)
 
-// Get and/or fill the cached value for a given keyDbg
+// Get and/or fill the cached value for a given key
 func (c ServiceFunc) Get(key string, fn func() (any, error)) (any, error) {
 	return c(key, fn)
 }
 
 // New makes cache middleware for given cache.Service and optional set of params
-// By default allowed methods limited to GET only and key for request's URL
+// By default allowed methods limited to GET only and key made from the request's URL, host and method
 func New(svc Service, opts ...func(m *Middleware)) *Middleware {
 	res := Middleware{Service: svc, allowedMethods: []string{"GET"}}
 	for _, opt := range opts {

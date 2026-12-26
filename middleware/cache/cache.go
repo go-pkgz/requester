@@ -6,13 +6,13 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httputil"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/go-pkgz/requester/middleware"
+	"github.com/go-pkgz/requester/middleware/internal/cachekey"
 )
 
 // Middleware for caching responses. The key cache generated from request.
@@ -60,26 +60,25 @@ func New(svc Service, opts ...func(m *Middleware)) *Middleware {
 // Key extracted from the request and options defines what part of request should be used for key and what method
 // are allowed for caching.
 func (m *Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
-	fn := func(req *http.Request) (resp *http.Response, err error) {
-
-		if m.Service == nil || !m.methodCacheable(req) {
+	fn := func(req *http.Request) (*http.Response, error) {
+		if m.Service == nil || !containsFold(m.allowedMethods, req.Method) {
 			return next.RoundTrip(req)
 		}
 
-		key, cacheable, e := m.extractCacheKey(req)
-		if e != nil {
-			return nil, fmt.Errorf("cache key: %w", e)
+		key, cacheable, err := m.extractCacheKey(req)
+		if err != nil {
+			return nil, fmt.Errorf("cache key: %w", err)
 		}
 		if !cacheable {
 			return next.RoundTrip(req)
 		}
 
 		sent := false
-		cachedResp, e := m.Get(key, func() (any, error) {
+		cachedResp, err := m.Get(key, func() (any, error) {
 			sent = true
-			resp, err = next.RoundTrip(req)
-			if err != nil {
-				return nil, fmt.Errorf("cache: transport error: %w", err)
+			resp, tripErr := next.RoundTrip(req)
+			if tripErr != nil {
+				return nil, fmt.Errorf("cache: transport error: %w", tripErr)
 			}
 			if resp.Request == nil {
 				resp.Request = req // tells the dump that a response to HEAD has a length but no body
@@ -97,8 +96,8 @@ func (m *Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 			_ = req.Body.Close() // a round tripper must close the body even if the request is not sent
 		}
 
-		if e != nil {
-			return nil, fmt.Errorf("cache read for %s: %w", key, e)
+		if err != nil {
+			return nil, fmt.Errorf("cache read for %s: %w", key, err)
 		}
 
 		var body []byte
@@ -118,57 +117,25 @@ func (m *Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 // extractCacheKey makes a key of the request, cacheable is false if the body looks already read and the key can be the one
 // of another request
 func (m *Middleware) extractCacheKey(req *http.Request) (key string, cacheable bool, err error) {
-	bkey := ""
-	if m.keyComponents.body && m.keyFunc == nil && req.Body != nil && req.Body != http.NoBody {
-		body, e := io.ReadAll(req.Body)
-		_ = req.Body.Close()
-		if e != nil {
-			return "", false, fmt.Errorf("cache: failed to read body: %w", e)
-		}
-		req.Body = io.NopCloser(bytes.NewReader(body))
-		bkey = string(body)
-		// with an unknown length and nothing read, the transport or a retry can still send a body from GetBody
-		partial := req.ContentLength > 0 && int64(len(body)) != req.ContentLength
-		if partial || (bkey == "" && req.GetBody != nil) {
-			return "", false, nil
-		}
+	bkey, cacheable, err := cachekey.ReadBody(req, m.keyComponents.body && m.keyFunc == nil)
+	if err != nil {
+		return "", false, fmt.Errorf("cache: failed to read body: %w", err)
 	}
-
-	hkey := ""
-	if m.keyComponents.headers.enabled && m.keyFunc == nil {
-		var hh []string
-		for k, h := range req.Header {
-			if !m.headerAllowed(k) {
-				continue
-			}
-			var hb strings.Builder
-			fmt.Fprintf(&hb, "%d:%s", len(k), k)
-			for _, v := range h {
-				fmt.Fprintf(&hb, "%d:%s", len(v), v)
-			}
-			// the whole record is length-prefixed too, a multi-valued header can't look like several headers
-			hh = append(hh, fmt.Sprintf("%d:%s", hb.Len(), hb.String()))
-		}
-		sort.Strings(hh)
-		hkey = strings.Join(hh, "")
-	}
-
-	// req.Host overrides the URL host on the wire, responses from different virtual hosts must not share an entry
-	host := req.Host
-	if host == "" {
-		host = req.URL.Host
+	if !cacheable {
+		return "", false, nil
 	}
 
 	if m.keyFunc != nil {
 		key = m.keyFunc(req)
 	} else {
-		// a URL with an opaque part is written without the user and the host, so the opaque part goes in on its own.
-		// only such a URL adds a part, the keys of other URLs in a persistent cache stay valid
-		u := *req.URL
-		u.Opaque = ""
-		fields := []string{u.String(), host, req.Method, hkey, bkey}
-		if req.URL.Opaque != "" {
-			fields = append(fields, req.URL.Opaque)
+		var hkey string
+		if m.keyComponents.headers.enabled {
+			hkey = cachekey.Headers(req.Header, m.headerAllowed)
+		}
+		plain, opaque := cachekey.URL(req.URL)
+		fields := []string{plain, cachekey.Host(req), req.Method, hkey, bkey}
+		if opaque != "" { // keep the five fields of ordinary URLs in persistent caches
+			fields = append(fields, opaque)
 		}
 
 		// every part goes in as a length-prefixed field, so a value of one part can't be read as another one
@@ -186,34 +153,13 @@ func (m *Middleware) extractCacheKey(req *http.Request) (key string, cacheable b
 }
 
 func (m *Middleware) headerAllowed(key string) bool {
-	if !m.keyComponents.headers.enabled {
-		return false
+	headers := m.keyComponents.headers
+	if len(headers.include) > 0 {
+		return containsFold(headers.include, key)
 	}
-	if len(m.keyComponents.headers.include) > 0 {
-		for _, h := range m.keyComponents.headers.include {
-			if strings.EqualFold(key, h) {
-				return true
-			}
-		}
-		return false
-	}
-
-	if len(m.keyComponents.headers.exclude) > 0 {
-		for _, h := range m.keyComponents.headers.exclude {
-			if strings.EqualFold(key, h) {
-				return false
-			}
-		}
-		return true
-	}
-	return true
+	return !containsFold(headers.exclude, key)
 }
 
-func (m *Middleware) methodCacheable(req *http.Request) bool {
-	for _, m := range m.allowedMethods {
-		if strings.EqualFold(m, req.Method) {
-			return true
-		}
-	}
-	return false
+func containsFold(values []string, key string) bool {
+	return slices.ContainsFunc(values, func(v string) bool { return strings.EqualFold(v, key) })
 }

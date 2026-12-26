@@ -149,12 +149,13 @@ func Test_extractCacheKey(t *testing.T) {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			c := New(nil, tt.opts...)
 			c.dbg = true
-			keyDbg, err := c.extractCacheKey(tt.req)
+			keyDbg, cacheable, err := c.extractCacheKey(tt.req)
 			assert.NoError(t, err)
+			assert.True(t, cacheable)
 			assert.Equal(t, tt.keyDbg, keyDbg)
 
 			c.dbg = false
-			keyHash, err := c.extractCacheKey(tt.req)
+			keyHash, _, err := c.extractCacheKey(tt.req)
 			assert.NoError(t, err)
 			assert.Equal(t, tt.keyHash, keyHash)
 
@@ -251,7 +252,7 @@ func TestMiddleware_EdgeCases(t *testing.T) {
 		errReader := &errorReader{err: errors.New("read error")}
 		req, err := http.NewRequest("POST", "http://example.com", errReader)
 		require.NoError(t, err)
-		_, err = c.extractCacheKey(req)
+		_, _, err = c.extractCacheKey(req)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "read error")
 		assert.True(t, errReader.closed)
@@ -263,7 +264,7 @@ func TestMiddleware_EdgeCases(t *testing.T) {
 		req, err := http.NewRequest("POST", "http://example.com", body)
 		require.NoError(t, err)
 		req.Header.Set("Test", "value")
-		key1, err := c.extractCacheKey(req)
+		key1, _, err := c.extractCacheKey(req)
 		require.NoError(t, err)
 
 		// same request but different header
@@ -271,7 +272,7 @@ func TestMiddleware_EdgeCases(t *testing.T) {
 		req, err = http.NewRequest("POST", "http://example.com", body)
 		require.NoError(t, err)
 		req.Header.Set("Test", "different")
-		key2, err := c.extractCacheKey(req)
+		key2, _, err := c.extractCacheKey(req)
 		require.NoError(t, err)
 
 		assert.NotEqual(t, key1, key2)
@@ -336,6 +337,86 @@ func TestMiddleware_KeyWithBody(t *testing.T) {
 				assert.Equal(t, 2, misses, "the third response is from the cache")
 			})
 		}
+	}
+}
+
+// the key had neither the server nor the user of an opaque URL, so different requests shared a response
+func TestMiddleware_OpaqueURL(t *testing.T) {
+	calls := 0
+	h := New(mapService()).Middleware(middleware.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	}))
+
+	for _, tt := range []struct{ addr, opaque string }{
+		{"http://one.example.com/path", ""},
+		{"http://one.example.com/path", "//one.example.com/path"},
+		{"http://one.example.com/path", "/a%2Fb"},
+		{"http://two.example.com/path", "/a%2Fb"},
+		{"http://alice:1@one.example.com/path", "/a%2Fb"},
+		{"http://bob:2@one.example.com/path", "/a%2Fb"},
+	} {
+		req, err := http.NewRequest("GET", tt.addr, http.NoBody)
+		require.NoError(t, err)
+		req.Host, req.URL.Opaque = "example.com", tt.opaque
+		before := calls
+		for range 2 {
+			resp, err := h.RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+		}
+		assert.Equal(t, before+1, calls, "%s, opaque %q", tt.addr, tt.opaque)
+	}
+}
+
+// a request sent again had the key of an empty body, so it could get the response of an empty request
+func TestMiddleware_BodyAlreadyRead(t *testing.T) {
+	newRequest := func(body string, read int) *http.Request {
+		req, err := http.NewRequest("POST", "http://example.com/", strings.NewReader(body))
+		require.NoError(t, err)
+		_, err = io.CopyN(io.Discard, req.Body, int64(read))
+		require.NoError(t, err)
+		return req
+	}
+	unknownLength := func(req *http.Request) *http.Request {
+		req.ContentLength = -1
+		return req
+	}
+	a, b := newRequest("A", 0), newRequest("B", 0)
+	tests := []struct {
+		name     string
+		requests []*http.Request
+		want     []string
+	}{
+		{"after an empty one", []*http.Request{newRequest("", 0), newRequest("A", 1)}, []string{"", "A"}},
+		{"before an empty one", []*http.Request{newRequest("A", 1), newRequest("", 0)}, []string{"A", ""}},
+		{"in part, after the same rest", []*http.Request{newRequest("B", 0), newRequest("AB", 1)}, []string{"B", "AB"}},
+		{"in part, before the same rest", []*http.Request{newRequest("AB", 1), newRequest("B", 0)}, []string{"AB", "B"}},
+		{"unknown length", []*http.Request{newRequest("", 0), unknownLength(newRequest("A", 1))}, []string{"", "A"}},
+		{"sent again", []*http.Request{a, b, a, b}, []string{"A", "B", "A", "B"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			next := middleware.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				_, err := io.Copy(io.Discard, req.Body)
+				require.NoError(t, err)
+				body, err := req.GetBody()
+				require.NoError(t, err)
+				return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+			})
+			h := New(mapService(), Methods("POST"), KeyWithBody).Middleware(next)
+			for i, req := range tt.requests {
+				resp, err := h.RoundTrip(req)
+				require.NoError(t, err)
+				data, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				assert.Equal(t, tt.want[i], string(data), "request %d", i)
+			}
+			assert.Equal(t, len(tt.requests), calls)
+		})
 	}
 }
 
@@ -454,6 +535,20 @@ func TestMiddleware_ClosesFailedResponse(t *testing.T) {
 	_, err = New(svc).Middleware(next).RoundTrip(req)
 	require.ErrorContains(t, err, "read error")
 	assert.True(t, body.closed)
+}
+
+func mapService() ServiceFunc {
+	stored := map[string]any{}
+	return func(key string, fn func() (any, error)) (any, error) {
+		if _, found := stored[key]; !found {
+			val, err := fn()
+			if err != nil {
+				return nil, err
+			}
+			stored[key] = val
+		}
+		return stored[key], nil
+	}
 }
 
 type errorReader struct {

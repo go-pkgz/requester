@@ -57,7 +57,8 @@ func (m Middleware) Middleware(next http.RoundTripper) http.RoundTripper {
 		if m.body && req.Body == http.NoBody { // not replaced, Retry and Repeater can't send another body without GetBody again
 			bodyLog = " body: "
 		}
-		if m.body && req.Body != nil && req.Body != http.NoBody {
+		// reading the body of a canceled request may block
+		if m.body && req.Body != nil && req.Body != http.NoBody && req.Context().Err() == nil {
 			body, e := io.ReadAll(req.Body)
 			if e == nil {
 				_ = req.Body.Close()

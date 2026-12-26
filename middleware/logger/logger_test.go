@@ -318,6 +318,19 @@ func TestMiddleware_BodyReadError(t *testing.T) {
 	})
 }
 
+func TestMiddleware_CanceledRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	body := &brokenBody{data: "abc"}
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://example.com", body)
+	require.NoError(t, err)
+
+	_, err = New(Func(t.Logf), WithBody).Middleware(http.DefaultTransport).RoundTrip(req)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, body.done, "reading the body can block")
+	assert.True(t, body.closed)
+}
+
 // brokenBody returns the error once and io.EOF after it, like the body of an incoming request when its client disconnects
 type brokenBody struct {
 	data   string

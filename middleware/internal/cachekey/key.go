@@ -11,8 +11,9 @@ import (
 	"strings"
 )
 
-// ReadBody returns the body for the key and puts it back into the request. cacheable is false if ContentLength is positive
-// and differs from the number of bytes read, or if nothing was read and GetBody is set.
+// ReadBody returns the body for the key and puts it back into the request. A body that is not included, nil or http.NoBody
+// is not read and stays cacheable. For any other body, cacheable is false if ContentLength is positive and differs from the
+// number of bytes read, or if nothing was read and GetBody is set.
 func ReadBody(req *http.Request, include bool) (body string, cacheable bool, err error) {
 	if !include || req.Body == nil || req.Body == http.NoBody {
 		return "", true, nil
